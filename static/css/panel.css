@@ -23,7 +23,7 @@ th{text-align:left;padding:10px 14px;color:var(--muted);font-weight:600;border-b
 td.ac{white-space:nowrap;text-align:right}.empty{color:var(--muted);padding:14px}
 .lk{background:none;border:0;color:var(--brand);font:600 .9rem Manrope;cursor:pointer;padding:4px 7px}.lk:hover{text-decoration:underline}.lk.x{color:var(--bad)}
 .b{display:inline-block;padding:.1em .7em;border-radius:999px;font-size:.82rem;font-weight:600;background:#e8e9fb;color:var(--brand)}
-.b.confirmada,.b.activo,.b.operativo,.b.pagado{background:#d8f4ef;color:#067a6f}.b.pendiente,.b.mantenimiento,.b.pausado{background:#fff1cc;color:#8a5d00}.b.cancelada,.b.ausente,.b.fuera{background:#fbdfe4;color:var(--bad)}.b.atendida,.b.finalizado{background:#e6e6ee;color:#444}
+.b.confirmada,.b.activo,.b.operativo,.b.pagado{background:#d8f4ef;color:#067a6f}.b.pendiente,.b.mantenimiento,.b.pausado{background:#fff1cc;color:#8a5d00}.b.cancelada,.b.ausente,.b.fuera{background:#fbdfe4;color:var(--bad)}.b.atendida,.b.finalizado{background:#e6e6ee;color:#444}.b.alto{background:#fbdfe4;color:var(--bad)}.b.medio{background:#fff1cc;color:#8a5d00}.b.bajo{background:#d8f4ef;color:#067a6f}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}.stats .card{margin:0}.stats b{display:block;font:800 2rem Sora;color:var(--brand)}
 .row{display:grid;grid-template-columns:150px 1fr 30px;gap:10px;align-items:center;margin:8px 0;font-size:.92rem}.bar{height:10px;border-radius:9px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;background:var(--teal)}
 .occ td,.occ th{padding:6px;text-align:center;font-size:.8rem}.occ td:first-child,.occ th:first-child{text-align:left;min-width:170px}.occ td.on{background:var(--brand)}.occ small{display:block;color:var(--muted)}

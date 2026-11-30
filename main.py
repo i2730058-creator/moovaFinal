@@ -1,13 +1,18 @@
 """MOOVA Clinic - API (FastAPI + MySQL/MariaDB o SQLite). Sirve también el frontend en /static."""
-import os, re, json, hmac, secrets, hashlib, threading, urllib.parse, urllib.request, datetime as dt
-from contextlib import contextmanager
+import os, re, json, hmac, secrets, hashlib, threading, time, logging, urllib.parse, urllib.request, datetime as dt
+from contextlib import contextmanager, asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Depends, Header, Query, Request
+from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from payments import (NiubizClient, YapeClient, PlinClient,
                       PaymentNotConfigured, PaymentProviderError, qr_url,
                       demo_activo, adelanto_factor, demo_qr)
+import sms
+
+logger = logging.getLogger("moova")
 
 # Motor: se usa MySQL cuando hay DB_HOST (o DB_DRIVER=mysql); si no, SQLite local.
 MYSQL = bool(os.getenv("DB_HOST")) or os.getenv("DB_DRIVER", "").lower() in ("mysql", "mariadb")
@@ -34,6 +39,40 @@ RECIENTE = ("s.creado > DATE_SUB(NOW(), INTERVAL 7 DAY)" if MYSQL
 APISPERU_TOKEN = os.getenv("APISPERU_TOKEN", "").strip()
 _dni_cache, _dni_lock = {}, threading.Lock()
 
+# ---------------- configuración de seguridad / jobs ----------------
+def _env_int(nombre, default, minimo=1):
+    try:
+        return max(minimo, int(os.getenv(nombre, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+PRODUCTION = os.getenv("APP_ENV", os.getenv("ENV", "")).lower() in ("production", "prod", "produccion")
+TRUST_PROXY = os.getenv("TRUST_PROXY", "0") == "1"
+DOCS_ENABLED = os.getenv("DOCS_ENABLED", "1") == "1"
+
+LOGIN_MAX_INTENTOS = _env_int("LOGIN_MAX_INTENTOS", 5)
+LOGIN_VENTANA_MIN = _env_int("LOGIN_VENTANA_MIN", 10)
+LOGIN_BLOQUEO_MIN = _env_int("LOGIN_BLOQUEO_MIN", 15)
+
+PAGOS_VENCIDOS_ENABLED = os.getenv("PAGOS_VENCIDOS_ENABLED", "1") == "1"
+PAGO_VENCIMIENTO_HORAS = _env_int("PAGO_VENCIMIENTO_HORAS", 24)
+PAGO_VENCIDO_CANCELA_CONFIRMADAS = os.getenv("PAGO_VENCIDO_CANCELA_CONFIRMADAS", "0") == "1"
+PAGOS_VENCIDOS_INTERVALO_MIN = _env_int("PAGOS_VENCIDOS_INTERVALO_MIN", 60)
+
+RECORDATORIO_HORA = os.getenv("RECORDATORIO_HORA", "18:00")
+RECORDATORIO_INTERVALO_MIN = _env_int("RECORDATORIO_INTERVALO_MIN", 15)
+RECORDATORIOS_ENABLED = os.getenv("RECORDATORIOS_ENABLED", "1" if sms.configurado() else "0") == "1"
+SMS_TERAPEUTA_ENABLED = os.getenv("SMS_TERAPEUTA_ENABLED", "1") == "1"
+RIESGO_DIAS_UMBRAL = _env_int("RIESGO_DIAS_UMBRAL", 30)
+RIESGO_AUSENCIAS_UMBRAL = _env_int("RIESGO_AUSENCIAS_UMBRAL", 2)
+LIMA_TZ = dt.timezone(dt.timedelta(hours=-5))  # America/Lima, sin horario de verano.
+
+_DISABLE_SCHEDULER = os.getenv("DISABLE_SCHEDULER", "0") == "1"
+_scheduler_stop = threading.Event()
+_scheduler_threads = []
+_scheduler_lock = threading.Lock()
+_scheduler_started = False
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usuarios(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, email TEXT UNIQUE NOT NULL, pw TEXT NOT NULL,
   rol TEXT NOT NULL CHECK(rol IN('admin','especialista','paciente')), telefono TEXT, activo INTEGER DEFAULT 1);
@@ -50,7 +89,8 @@ CREATE TABLE IF NOT EXISTS equipos(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL,
   estado TEXT DEFAULT 'operativo' CHECK(estado IN('operativo','mantenimiento','fuera de servicio')), prox_mantenimiento TEXT);
 CREATE TABLE IF NOT EXISTS citas(id INTEGER PRIMARY KEY, paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
   especialista_id INTEGER NOT NULL REFERENCES especialistas(id), sala_id INTEGER NOT NULL REFERENCES salas(id),
-  fecha TEXT NOT NULL, hora TEXT NOT NULL, motivo TEXT, estado TEXT DEFAULT 'pendiente');
+  fecha TEXT NOT NULL, hora TEXT NOT NULL, motivo TEXT, estado TEXT DEFAULT 'pendiente',
+  recordatorio_enviado INTEGER NOT NULL DEFAULT 0, recordatorio_enviado_en TEXT, recordatorio_error TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_cita_esp ON citas(especialista_id,fecha,hora) WHERE estado<>'cancelada';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_cita_sala ON citas(sala_id,fecha,hora) WHERE estado<>'cancelada';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_cita_pac ON citas(paciente_id,fecha,hora) WHERE estado<>'cancelada';
@@ -64,7 +104,17 @@ CREATE TABLE IF NOT EXISTS mensajes(id INTEGER PRIMARY KEY, nombre TEXT, email T
 CREATE TABLE IF NOT EXISTS pagos(id INTEGER PRIMARY KEY AUTOINCREMENT, cita_id INTEGER NOT NULL REFERENCES citas(id),
   paciente_id INTEGER NOT NULL REFERENCES pacientes(id), metodo TEXT NOT NULL, monto REAL NOT NULL,
   referencia TEXT UNIQUE NOT NULL, cobro_id TEXT, estado TEXT NOT NULL DEFAULT 'pendiente',
-  transaccion_id TEXT, creado TEXT DEFAULT CURRENT_TIMESTAMP, pagado_en TEXT);
+  transaccion_id TEXT, creado TEXT DEFAULT CURRENT_TIMESTAMP, pagado_en TEXT, vencido_en TEXT);
+CREATE INDEX IF NOT EXISTS ix_citas_recordatorio ON citas(fecha,estado,recordatorio_enviado);
+CREATE INDEX IF NOT EXISTS ix_pagos_estado_creado ON pagos(estado,creado);
+CREATE TABLE IF NOT EXISTS logs_auditoria(id INTEGER PRIMARY KEY AUTOINCREMENT, usuario_id INTEGER,
+  accion TEXT NOT NULL, tabla_afectada TEXT, registro_id INTEGER, detalle TEXT, ip_origen TEXT,
+  creado TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS ix_logs_auditoria_creado ON logs_auditoria(creado);
+CREATE INDEX IF NOT EXISTS ix_logs_auditoria_accion ON logs_auditoria(accion);
+CREATE TABLE IF NOT EXISTS notificaciones(id INTEGER PRIMARY KEY AUTOINCREMENT, paciente_id INTEGER NOT NULL,
+  cita_id INTEGER, canal TEXT NOT NULL, tipo TEXT NOT NULL, enviado_en TEXT,
+  estado TEXT NOT NULL, cita_web_id INTEGER);
 """
 
 # Esquema equivalente para MySQL/MariaDB. Los índices parciales de SQLite se
@@ -132,7 +182,11 @@ CREATE TABLE IF NOT EXISTS `citas` (
   `sala_id` INT NOT NULL, `fecha` DATE NOT NULL, `hora` CHAR(5) NOT NULL,
   `motivo` VARCHAR(300) DEFAULT NULL,
   `estado` ENUM('pendiente','confirmada','atendida','cancelada','ausente') NOT NULL DEFAULT 'pendiente',
+  `recordatorio_enviado` TINYINT(1) NOT NULL DEFAULT 0,
+  `recordatorio_enviado_en` DATETIME DEFAULT NULL,
+  `recordatorio_error` VARCHAR(255) DEFAULT NULL,
   PRIMARY KEY (`id`), KEY `idx_citas_fecha` (`fecha`),
+  KEY `idx_citas_recordatorio` (`fecha`,`estado`,`recordatorio_enviado`),
   CONSTRAINT `fk_citas_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
   CONSTRAINT `fk_citas_especialista` FOREIGN KEY (`especialista_id`) REFERENCES `especialistas` (`id`),
   CONSTRAINT `fk_citas_sala` FOREIGN KEY (`sala_id`) REFERENCES `salas` (`id`)
@@ -165,12 +219,28 @@ CREATE TABLE IF NOT EXISTS `pagos` (
   `id` INT NOT NULL AUTO_INCREMENT, `cita_id` INT NOT NULL, `paciente_id` INT NOT NULL,
   `metodo` VARCHAR(20) NOT NULL, `monto` DECIMAL(10,2) NOT NULL,
   `referencia` VARCHAR(80) NOT NULL, `cobro_id` VARCHAR(120) DEFAULT NULL,
-  `estado` ENUM('pendiente','pagado') NOT NULL DEFAULT 'pendiente',
+  `estado` ENUM('pendiente','pagado','vencido') NOT NULL DEFAULT 'pendiente',
   `transaccion_id` VARCHAR(120) DEFAULT NULL,
   `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, `pagado_en` DATETIME DEFAULT NULL,
+  `vencido_en` DATETIME DEFAULT NULL,
   PRIMARY KEY (`id`), UNIQUE KEY `uq_pagos_referencia` (`referencia`), KEY `idx_pagos_cita` (`cita_id`),
+  KEY `idx_pagos_estado_creado` (`estado`,`creado`),
   CONSTRAINT `fk_pagos_cita` FOREIGN KEY (`cita_id`) REFERENCES `citas` (`id`),
   CONSTRAINT `fk_pagos_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `logs_auditoria` (
+  `id` INT NOT NULL AUTO_INCREMENT, `usuario_id` INT DEFAULT NULL,
+  `accion` VARCHAR(100) NOT NULL, `tabla_afectada` VARCHAR(50) DEFAULT NULL,
+  `registro_id` INT DEFAULT NULL, `detalle` TEXT, `ip_origen` VARCHAR(45) DEFAULT NULL,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (`id`),
+  KEY `idx_logs_auditoria_creado` (`creado_en`), KEY `idx_logs_auditoria_accion` (`accion`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `notificaciones` (
+  `id` INT NOT NULL AUTO_INCREMENT, `paciente_id` INT NOT NULL, `cita_id` INT DEFAULT NULL,
+  `canal` ENUM('sms','whatsapp','email') NOT NULL, `tipo` VARCHAR(50) NOT NULL,
+  `enviado_en` DATETIME DEFAULT NULL, `estado` ENUM('enviado','fallido','pendiente') NOT NULL,
+  `cita_web_id` INT DEFAULT NULL, PRIMARY KEY (`id`),
+  KEY `idx_notificaciones_cita` (`cita_id`), KEY `idx_notificaciones_estado` (`estado`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
 
@@ -241,6 +311,41 @@ def run(sql, a=()):
         if es_conflicto(e): raise HTTPException(409, "Conflicto: el dato ya existe, está en uso o el horario ya fue tomado")
         raise
 
+def _ip(request):
+    if request is None:
+        return None
+    if TRUST_PROXY:
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff[:45]
+    return (request.client.host if request.client else None)
+
+def auditar(accion, usuario=None, tabla=None, registro_id=None, detalle=None, request=None):
+    """Registra una acción crítica sin romper la operación principal."""
+    try:
+        uid = usuario.get("id") if isinstance(usuario, dict) else usuario
+        if detalle is not None and not isinstance(detalle, str):
+            detalle = json.dumps(detalle, ensure_ascii=False, default=str)
+        detalle = (detalle or "")[:4000] or None
+        with conn() as c:
+            if MYSQL:
+                c.execute("INSERT INTO logs_auditoria(usuario_id,accion,tabla_afectada,registro_id,detalle,ip_origen) "
+                          "VALUES(?,?,?,?,?,?)", (uid, accion[:100], tabla, registro_id, detalle, _ip(request)))
+            else:
+                c.execute("INSERT INTO logs_auditoria(usuario_id,accion,tabla_afectada,registro_id,detalle,ip_origen) "
+                          "VALUES(?,?,?,?,?,?)", (uid, accion[:100], tabla, registro_id, detalle, _ip(request)))
+    except Exception:
+        logger.exception("No se pudo escribir en logs_auditoria")
+
+def registrar_notificacion(paciente_id, cita_id, canal, tipo, estado, cita_web_id=None):
+    """Registra el intento de notificación en la tabla puente si está disponible."""
+    try:
+        ahora = dt.datetime.now() if MYSQL else dt.datetime.now().isoformat(sep=" ")
+        run("INSERT INTO notificaciones(paciente_id,cita_id,canal,tipo,enviado_en,estado,cita_web_id) "
+            "VALUES(?,?,?,?,?,?,?)", (paciente_id, cita_id, canal, tipo, ahora, estado, cita_web_id))
+    except Exception:
+        logger.exception("No se pudo registrar la notificación")
+
 def hp(p, salt=None):
     salt = salt or secrets.token_hex(8)
     return salt + "$" + hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), 100_000).hex()
@@ -251,13 +356,127 @@ def pw_ok(p):
     if not (len(p) >= 8 and re.search(r"[A-Za-z]", p) and re.search(r"\d", p)):
         raise HTTPException(422, "La contraseña debe tener al menos 8 caracteres, con letras y números")
 
-app = FastAPI(title="MOOVA Clinic")
+# ---------------- límite de intentos de login ----------------
+_LOGIN_LIMIT = {}
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_MSG = "Demasiados intentos. Espera unos minutos e inténtalo de nuevo."
+
+def _login_keys(request, email):
+    return ("ip:" + (_ip(request) or "desconocida"), "correo:" + (email or "").lower().strip())
+
+def _login_estado(key, ahora):
+    e = _LOGIN_LIMIT.get(key)
+    if not e:
+        return None
+    if e["blocked_until"] > ahora:
+        return e
+    e["fallos"] = [t for t in e["fallos"] if ahora - t < LOGIN_VENTANA_MIN * 60]
+    if not e["fallos"]:
+        _LOGIN_LIMIT.pop(key, None)
+        return None
+    return e
+
+def _login_check(keys):
+    ahora = time.monotonic()
+    with _LOGIN_LOCK:
+        for key in keys:
+            e = _login_estado(key, ahora)
+            if e and (e["blocked_until"] > ahora or len(e["fallos"]) >= LOGIN_MAX_INTENTOS):
+                e["blocked_until"] = max(e["blocked_until"], ahora + LOGIN_BLOQUEO_MIN * 60)
+                _LOGIN_LIMIT[key] = e
+                raise HTTPException(429, _LOGIN_MSG)
+
+def _login_fallo(keys):
+    ahora = time.monotonic()
+    with _LOGIN_LOCK:
+        for key in keys:
+            e = _login_estado(key, ahora) or {"fallos": [], "blocked_until": 0.0}
+            e["fallos"].append(ahora)
+            e["fallos"] = [t for t in e["fallos"] if ahora - t < LOGIN_VENTANA_MIN * 60]
+            if len(e["fallos"]) >= LOGIN_MAX_INTENTOS:
+                e["blocked_until"] = ahora + LOGIN_BLOQUEO_MIN * 60
+            _LOGIN_LIMIT[key] = e
+        if len(_LOGIN_LIMIT) > 5000:
+            for key in list(_LOGIN_LIMIT):
+                _login_estado(key, ahora)
+
+def _login_ok(keys):
+    with _LOGIN_LOCK:
+        for key in keys:
+            _LOGIN_LIMIT.pop(key, None)
+
+def reset_login_limits():
+    """Utilidad para pruebas: deja el limitador en memoria como recién arrancado."""
+    with _LOGIN_LOCK:
+        _LOGIN_LIMIT.clear()
+
+# ---------------- app, autenticación y documentación ----------------
+@asynccontextmanager
+async def lifespan(_app):
+    iniciar_scheduler()
+    try:
+        yield
+    finally:
+        detener_scheduler()
+
+app = FastAPI(title="MOOVA Clinic", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+def _token_bearer(authorization):
+    return (authorization or "").replace("Bearer ", "").strip()
+
+def usuario_por_token(token):
+    if not token:
+        return None
+    return one("SELECT u.* FROM sesiones s JOIN usuarios u ON u.id=s.usuario_id "
+               "WHERE s.token=? AND u.activo=1 AND " + RECIENTE, (token,))
 
 def user(authorization: str = Header(None)):
-    t = (authorization or "").replace("Bearer ", "")
-    u = one("SELECT u.* FROM sesiones s JOIN usuarios u ON u.id=s.usuario_id WHERE s.token=? AND u.activo=1 AND " + RECIENTE, (t,))
+    u = usuario_por_token(_token_bearer(authorization))
     if not u: raise HTTPException(401, "Sesión no válida o vencida")
     return u
+
+def _admin_docs(authorization=None, token=None):
+    if not DOCS_ENABLED:
+        raise HTTPException(404, "Documentación desactivada")
+    u = usuario_por_token(token or _token_bearer(authorization))
+    if not u:
+        raise HTTPException(401, "Sesión de administrador requerida")
+    if u["rol"] != "admin":
+        raise HTTPException(403, "La documentación es solo para administradores")
+    return u
+
+def admin_docs(authorization: str = Header(None), token: Optional[str] = Query(None)):
+    return _admin_docs(authorization, token)
+
+@app.middleware("http")
+async def cabeceras_de_seguridad(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    if PRODUCTION:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+@app.get("/openapi.json", include_in_schema=False)
+def openapi_docs(u=Depends(admin_docs)):
+    return JSONResponse(app.openapi())
+
+@app.get("/docs", include_in_schema=False)
+def swagger_docs(u=Depends(admin_docs), token: Optional[str] = Query(None)):
+    url = "/openapi.json" + ("?token=" + urllib.parse.quote(token) if token else "")
+    resp = get_swagger_ui_html(openapi_url=url, title="MOOVA Clinic · API")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+@app.get("/redoc", include_in_schema=False)
+def redoc_docs(u=Depends(admin_docs), token: Optional[str] = Query(None)):
+    url = "/openapi.json" + ("?token=" + urllib.parse.quote(token) if token else "")
+    resp = get_redoc_html(openapi_url=url, title="MOOVA Clinic · API")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 def need(*roles):
     def dep(u=Depends(user)):
@@ -416,10 +635,24 @@ def registro(p: Persona):
     return crear_persona(p, "paciente")
 
 @app.post("/api/login")
-def login(b: Login):
-    u = one("SELECT * FROM usuarios WHERE email=? AND activo=1", (b.email.lower().strip(),))
-    if not u or not chk(b.password, u["pw"]): raise HTTPException(401, "Correo o contraseña incorrectos")
-    t = secrets.token_urlsafe(32); run("INSERT INTO sesiones(token,usuario_id) VALUES(?,?)", (t, u["id"])); return {"token": t}
+def login(b: Login, request: Request):
+    email = b.email.lower().strip()
+    keys = _login_keys(request, email)
+    try:
+        _login_check(keys)
+    except HTTPException:
+        auditar("login_bloqueado", tabla="usuarios", detalle={"email": email}, request=request)
+        raise
+    u = one("SELECT * FROM usuarios WHERE email=? AND activo=1", (email,))
+    if not u or not chk(b.password, u["pw"]):
+        _login_fallo(keys)
+        auditar("login_fallido", tabla="usuarios", detalle={"email": email}, request=request)
+        raise HTTPException(401, "Correo o contraseña incorrectos")
+    _login_ok(keys)
+    t = secrets.token_urlsafe(32)
+    run("INSERT INTO sesiones(token,usuario_id) VALUES(?,?)", (t, u["id"]))
+    auditar("login", usuario=u, request=request)
+    return {"token": t}
 
 @app.post("/api/logout")
 def logout(authorization: str = Header(None)):
@@ -477,12 +710,16 @@ def citas(u=Depends(user)):
     return rows(BASE + " ORDER BY fecha DESC,hora")
 
 @app.post("/api/citas")
-def cita_nueva(b: CitaIn, u=Depends(need("paciente", "admin"))):
+def cita_nueva(b: CitaIn, request: Request, u=Depends(need("paciente", "admin"))):
     pid = perfil(u, "pacientes") if u["rol"] == "paciente" else b.paciente_id
     if not pid: raise HTTPException(422, "Selecciona un paciente")
     if b.hora not in horas_libres(b.especialista_id, b.fecha): raise HTTPException(409, "Ese horario ya no está disponible")
-    return {"id": run("INSERT INTO citas(paciente_id,especialista_id,sala_id,fecha,hora,motivo,estado) VALUES(?,?,?,?,?,?,?)",
-        (pid, b.especialista_id, sala_libre(b.fecha, b.hora), b.fecha, b.hora, b.motivo, "confirmada" if u["rol"] == "admin" else "pendiente"))}
+    cid = run("INSERT INTO citas(paciente_id,especialista_id,sala_id,fecha,hora,motivo,estado) VALUES(?,?,?,?,?,?,?)",
+        (pid, b.especialista_id, sala_libre(b.fecha, b.hora), b.fecha, b.hora, b.motivo, "confirmada" if u["rol"] == "admin" else "pendiente"))
+    auditar("cita_creada", usuario=u, tabla="citas", registro_id=cid,
+            detalle={"paciente_id": pid, "especialista_id": b.especialista_id, "fecha": b.fecha, "hora": b.hora},
+            request=request)
+    return {"id": cid}
 
 def mi_cita(id, u):
     c = one("SELECT * FROM citas WHERE id=?", (id,))
@@ -493,23 +730,35 @@ def mi_cita(id, u):
     return c
 
 @app.patch("/api/citas/{id}")
-def cita_up(id: int, b: CitaUp, u=Depends(user)):
+def cita_up(id: int, b: CitaUp, request: Request, u=Depends(user)):
     c = mi_cita(id, u); activa = c["estado"] in ("pendiente", "confirmada")
+    accion, cambios = "cita_actualizada", {}
     if b.fecha and b.hora:
         if not activa: raise HTTPException(409, "Solo se pueden modificar citas pendientes o confirmadas")
         if b.hora not in horas_libres(c["especialista_id"], b.fecha, id): raise HTTPException(409, "Ese horario no está disponible")
         run("UPDATE citas SET fecha=?,hora=?,sala_id=?,estado=? WHERE id=?", (b.fecha, b.hora, sala_libre(b.fecha, b.hora, id),
             "pendiente" if u["rol"] == "paciente" else c["estado"], id))
+        accion = "cita_reprogramada"
+        cambios.update({"fecha_anterior": str(c["fecha"]), "hora_anterior": c["hora"],
+                        "fecha_nueva": b.fecha, "hora_nueva": b.hora})
     if b.motivo is not None: run("UPDATE citas SET motivo=? WHERE id=?", (b.motivo, id))
     if b.estado:
         if b.estado not in ESTADOS: raise HTTPException(422, "Estado no válido")
         if u["rol"] == "paciente" and (b.estado != "cancelada" or not activa): raise HTTPException(403, "Solo puedes cancelar citas activas")
         run("UPDATE citas SET estado=? WHERE id=?", (b.estado, id))
+        accion = "cita_cancelada" if b.estado == "cancelada" else "cita_" + b.estado
+        cambios.update({"estado_anterior": c["estado"], "estado_nuevo": b.estado})
+    auditar(accion, usuario=u, tabla="citas", registro_id=id, detalle=cambios, request=request)
+    if accion in ("cita_reprogramada", "cita_cancelada"):
+        avisar_terapeuta(id, "reprogramada" if accion == "cita_reprogramada" else "cancelada",
+                         usuario=u, request=request)
     return {"ok": True}
 
 @app.delete("/api/citas/{id}")
-def cita_del(id: int, u=Depends(need("admin"))):
-    run("DELETE FROM citas WHERE id=?", (id,)); return {"ok": True}
+def cita_del(id: int, request: Request, u=Depends(need("admin"))):
+    run("DELETE FROM citas WHERE id=?", (id,))
+    auditar("cita_eliminada", usuario=u, tabla="citas", registro_id=id, request=request)
+    return {"ok": True}
 
 # ---------- pagos reales (nunca se simula un pago aprobado) ----------
 def cliente_pago(metodo):
@@ -524,11 +773,180 @@ def pago_visible(id, u):
 
 def confirmar_pago(p, transaccion_id=""):
     if p["estado"] == "pagado": return one("SELECT * FROM pagos WHERE id=?", (p["id"],))
+    vencido = p["estado"] == "vencido"
     ahora = dt.datetime.now() if MYSQL else dt.datetime.now().isoformat(sep=" ")
     run("UPDATE pagos SET estado='pagado',pagado_en=?,transaccion_id=COALESCE(?,transaccion_id) WHERE id=?",
         (ahora, transaccion_id or None, p["id"]))
-    run("UPDATE citas SET estado='confirmada' WHERE id=? AND estado='pendiente'", (p["cita_id"],))
+    cita = one("SELECT * FROM citas WHERE id=?", (p["cita_id"],))
+    if cita and cita["estado"] == "cancelada" and vencido:
+        # El proveedor confirmó después de vencer el plazo. Se intenta recuperar
+        # la cita solo si el horario sigue libre; nunca se duplica una reserva.
+        if cita["hora"] in horas_libres(cita["especialista_id"], cita["fecha"], cita["id"]):
+            run("UPDATE citas SET estado='confirmada' WHERE id=?", (cita["id"],))
+            auditar("cita_reactivada_tras_pago", tabla="citas", registro_id=cita["id"],
+                    detalle={"pago_id": p["id"], "fecha": str(cita["fecha"]), "hora": cita["hora"]})
+        else:
+            auditar("pago_tardio_sin_cupo", tabla="pagos", registro_id=p["id"],
+                    detalle={"cita_id": cita["id"], "motivo": "horario ocupado tras vencer"})
+    else:
+        run("UPDATE citas SET estado='confirmada' WHERE id=? AND estado='pendiente'", (p["cita_id"],))
+    if vencido:
+        auditar("pago_confirmado_vencido", tabla="pagos", registro_id=p["id"],
+                detalle={"cita_id": p["cita_id"], "transaccion_id": transaccion_id or None})
+    auditar("pago_confirmado", tabla="pagos", registro_id=p["id"],
+            detalle={"cita_id": p["cita_id"], "metodo": p["metodo"], "monto": float(p["monto"]),
+                     "referencia": p["referencia"], "vencido": vencido})
     return one("SELECT * FROM pagos WHERE id=?", (p["id"],))
+
+def liberar_pagos_vencidos():
+    """Marca como vencidos los pagos impagos y libera sus citas.
+
+    Es idempotente: solo toca pagos en estado 'pendiente' que superaron el
+    plazo configurado. Se ejecuta por el scheduler o manualmente desde admin.
+    """
+    if not PAGOS_VENCIDOS_ENABLED:
+        return {"ok": False, "motivo": "PAGOS_VENCIDOS_ENABLED=0", "vencidos": 0, "citas_liberadas": 0}
+    minutos = PAGO_VENCIMIENTO_HORAS * 60
+    if MYSQL:
+        criterio = "p.creado < DATE_SUB(NOW(), INTERVAL %d MINUTE)" % minutos
+    else:
+        criterio = "p.creado < datetime('now', '-%d minutes')" % minutos
+    pendientes = rows(
+        "SELECT p.id,p.cita_id,p.paciente_id,p.monto,p.referencia,p.creado,"
+        "c.estado cita_estado,c.fecha cita_fecha,c.hora cita_hora "
+        "FROM pagos p JOIN citas c ON c.id=p.cita_id "
+        "WHERE p.estado='pendiente' AND " + criterio)
+    ahora = dt.datetime.now() if MYSQL else dt.datetime.now().isoformat(sep=" ")
+    vencidos = liberadas = 0
+    for p in pendientes:
+        run("UPDATE pagos SET estado='vencido',vencido_en=? WHERE id=? AND estado='pendiente'",
+            (ahora, p["id"]))
+        vencidos += 1
+        auditar("pago_vencido", tabla="pagos", registro_id=p["id"],
+                detalle={"cita_id": p["cita_id"], "monto": float(p["monto"]),
+                         "referencia": p["referencia"], "horas": PAGO_VENCIMIENTO_HORAS})
+        cancelar = p["cita_estado"] == "pendiente" or (
+            PAGO_VENCIDO_CANCELA_CONFIRMADAS and p["cita_estado"] == "confirmada")
+        if cancelar and one("SELECT 1 FROM pagos WHERE cita_id=? AND estado='pagado'", (p["cita_id"],)):
+            cancelar = False  # la cita ya se pagó por otro medio: no se libera
+        if cancelar:
+            run("UPDATE citas SET estado='cancelada' WHERE id=? AND estado=?",
+                (p["cita_id"], p["cita_estado"]))
+            liberadas += 1
+            auditar("cita_liberada_por_impago", tabla="citas", registro_id=p["cita_id"],
+                    detalle={"pago_id": p["id"], "fecha": str(p["cita_fecha"]),
+                             "hora": p["cita_hora"], "estado_anterior": p["cita_estado"]})
+    if vencidos:
+        logger.info("Pagos vencidos: %s; citas liberadas: %s", vencidos, liberadas)
+    return {"ok": True, "vencidos": vencidos, "citas_liberadas": liberadas,
+            "horas": PAGO_VENCIMIENTO_HORAS}
+
+def _hora_recordatorio():
+    try:
+        hh, mm = [int(x) for x in RECORDATORIO_HORA.split(":")]
+        return dt.time(max(0, min(hh, 23)), max(0, min(mm, 59)))
+    except Exception:
+        return dt.time(18, 0)
+
+def _texto_recordatorio(c):
+    fecha = dt.date.fromisoformat(str(c["fecha"])[:10]).strftime("%d/%m/%Y")
+    return ("MOOVA Clinic: Hola %s, te recordamos tu cita de %s el %s a las %s con %s. "
+            "Si no puedes asistir, cancela desde tu panel." %
+            (str(c["paciente"]).split()[0], c["terapia"], fecha, c["hora"], c["especialista"]))
+
+def enviar_recordatorios(force=False):
+    """Envía SMS de recordatorio para las citas de mañana (una sola vez por cita)."""
+    ahora_lima = dt.datetime.now(LIMA_TZ)
+    if not force and ahora_lima.time() < _hora_recordatorio():
+        return {"ok": False, "motivo": "Aún no es la hora configurada (%s)" % RECORDATORIO_HORA,
+                "enviados": 0, "fallidos": 0, "omitidos": 0}
+    objetivo = (ahora_lima.date() + dt.timedelta(days=1)).isoformat()
+    citas = rows(
+        "SELECT c.id,c.paciente_id,c.fecha,c.hora,up.nombre paciente,up.telefono,"
+        "ue.nombre especialista,t.nombre terapia FROM citas c "
+        "JOIN pacientes p ON p.id=c.paciente_id JOIN usuarios up ON up.id=p.usuario_id "
+        "JOIN especialistas e ON e.id=c.especialista_id JOIN usuarios ue ON ue.id=e.usuario_id "
+        "JOIN terapias t ON t.id=e.terapia_id "
+        "WHERE c.fecha=? AND c.estado IN ('pendiente','confirmada') "
+        "AND (c.recordatorio_enviado=0 OR c.recordatorio_enviado IS NULL) ORDER BY c.hora", (objetivo,))
+    enviados = fallidos = 0
+    for c in citas:
+        mensaje = _texto_recordatorio(c)
+        error = None
+        try:
+            sms.enviar(c["telefono"], mensaje)
+        except Exception as exc:
+            error = str(exc)[:255]
+        marca = dt.datetime.now() if MYSQL else dt.datetime.now().isoformat(sep=" ")
+        run("UPDATE citas SET recordatorio_enviado=1,recordatorio_enviado_en=?,recordatorio_error=? WHERE id=?",
+            (marca, error, c["id"]))
+        if error:
+            fallidos += 1
+            registrar_notificacion(c["paciente_id"], c["id"], "sms", "recordatorio", "fallido")
+            auditar("recordatorio_sms_fallido", tabla="citas", registro_id=c["id"],
+                    detalle={"paciente_id": c["paciente_id"], "error": error})
+        else:
+            enviados += 1
+            registrar_notificacion(c["paciente_id"], c["id"], "sms", "recordatorio", "enviado")
+            auditar("recordatorio_sms_enviado", tabla="citas", registro_id=c["id"],
+                    detalle={"paciente_id": c["paciente_id"], "fecha": str(c["fecha"]), "hora": c["hora"]})
+    if citas:
+        logger.info("Recordatorios SMS: %s enviados, %s fallidos", enviados, fallidos)
+    return {"ok": True, "fecha": objetivo, "enviados": enviados, "fallidos": fallidos,
+            "omitidos": 0, "total": len(citas)}
+
+def _mascara_telefono(telefono):
+    digitos = re.sub(r"\D", "", str(telefono or ""))
+    return ("***" + digitos[-4:]) if digitos else None
+
+def avisar_terapeuta(cita_id, evento, usuario=None, request=None):
+    """Envía al terapeuta un SMS por reprogramación/cancelación.
+
+    El resultado (enviado, fallido u omitido) siempre queda en logs_auditoria.
+    """
+    if not SMS_TERAPEUTA_ENABLED:
+        return {"ok": False, "motivo": "SMS_TERAPEUTA_ENABLED=0"}
+    c = one("SELECT c.id,c.especialista_id,c.fecha,c.hora,up.nombre paciente,ue.nombre especialista,"
+            "ue.telefono,t.nombre terapia FROM citas c "
+            "JOIN pacientes p ON p.id=c.paciente_id JOIN usuarios up ON up.id=p.usuario_id "
+            "JOIN especialistas e ON e.id=c.especialista_id JOIN usuarios ue ON ue.id=e.usuario_id "
+            "JOIN terapias t ON t.id=e.terapia_id WHERE c.id=?", (cita_id,))
+    if not c:
+        return {"ok": False, "motivo": "cita no encontrada"}
+    fecha = dt.date.fromisoformat(str(c["fecha"])[:10]).strftime("%d/%m/%Y")
+    if evento == "reprogramada":
+        texto = ("MOOVA Clinic: la cita de %s (%s) se reprogramó para el %s a las %s." %
+                 (c["paciente"], c["terapia"], fecha, c["hora"]))
+    else:
+        texto = ("MOOVA Clinic: la cita de %s (%s) del %s a las %s fue cancelada." %
+                 (c["paciente"], c["terapia"], fecha, c["hora"]))
+    if not sms.configurado() and not sms.dry_run():
+        auditar("sms_terapeuta_omitido", usuario=usuario, tabla="citas", registro_id=cita_id,
+                detalle={"evento": evento, "especialista_id": c["especialista_id"],
+                         "motivo": "TextBee no configurado"}, request=request)
+        return {"ok": False, "motivo": "TextBee no configurado"}
+    error = None
+    try:
+        sms.enviar(c["telefono"], texto)
+    except Exception as exc:
+        error = str(exc)[:255]
+    accion = "sms_terapeuta_fallido" if error else "sms_terapeuta_enviado"
+    auditar(accion, usuario=usuario, tabla="citas", registro_id=cita_id,
+            detalle={"evento": evento, "especialista_id": c["especialista_id"],
+                     "telefono": _mascara_telefono(c["telefono"]), "error": error}, request=request)
+    return {"ok": not bool(error), "error": error}
+
+@app.post("/api/admin/pagos/vencidos/ejecutar")
+def admin_ejecutar_pagos_vencidos(request: Request, u=Depends(need("admin"))):
+    res = liberar_pagos_vencidos()
+    auditar("job_pagos_vencidos_manual", usuario=u, detalle=res, request=request)
+    return res
+
+@app.post("/api/admin/recordatorios/ejecutar")
+def admin_ejecutar_recordatorios(request: Request, force: bool = True, u=Depends(need("admin"))):
+    res = enviar_recordatorios(force=force)
+    auditar("job_recordatorios_manual", usuario=u, detalle=res, request=request)
+    return res
 
 @app.get("/api/pagos/metodos")
 def metodos_pago(u=Depends(user)):
@@ -541,7 +959,7 @@ def metodos_pago(u=Depends(user)):
              "sdk_url": niubiz.sdk_url if niubiz.is_configured() else None}]
 
 @app.post("/api/pagos/iniciar")
-def pago_iniciar(b: PagoIn, u=Depends(need("paciente"))):
+def pago_iniciar(b: PagoIn, request: Request, u=Depends(need("paciente"))):
     pid = perfil(u, "pacientes")
     c = one(BASE + " WHERE c.id=? AND c.paciente_id=?", (b.cita_id, pid))
     if not c: raise HTTPException(404, "Cita no encontrada")
@@ -555,6 +973,9 @@ def pago_iniciar(b: PagoIn, u=Depends(need("paciente"))):
     referencia = "MOOVA-%s-%s" % (c["id"], secrets.token_hex(4).upper())
     pago_id = run("INSERT INTO pagos(cita_id,paciente_id,metodo,monto,referencia) VALUES(?,?,?,?,?)",
                   (c["id"], pid, b.metodo, monto, referencia))
+    auditar("pago_iniciado", usuario=u, tabla="pagos", registro_id=pago_id,
+            detalle={"cita_id": c["id"], "metodo": b.metodo, "monto": monto, "referencia": referencia},
+            request=request)
     cliente = cliente_pago(b.metodo)
     try:
         if b.metodo == "tarjeta":
@@ -604,7 +1025,7 @@ def demo_iniciar(b: DemoIn, u=Depends(need("paciente"))):
             "referencia": referencia, "qr": demo_qr(referencia), "demo": True}
 
 @app.post("/api/pagos/demo/confirmar")
-def demo_confirmar(b: DemoIn, u=Depends(need("paciente"))):
+def demo_confirmar(b: DemoIn, request: Request, u=Depends(need("paciente"))):
     """Crea la cita Y su pago simulado juntos, solo cuando el paciente confirma."""
     monto, total, terapia, factor = demo_validar(b)
     if not b.referencia: raise HTTPException(422, "Falta la referencia del pago demo")
@@ -626,6 +1047,11 @@ def demo_confirmar(b: DemoIn, u=Depends(need("paciente"))):
     except Exception as e:
         if es_conflicto(e): raise HTTPException(409, "El horario ya fue tomado por otra persona")
         raise
+    auditar("pago_demo_confirmado", usuario=u, tabla="pagos",
+            detalle={"cita_id": cita_id, "monto": monto, "referencia": b.referencia,
+                     "fecha": b.fecha, "hora": b.hora}, request=request)
+    auditar("cita_creada", usuario=u, tabla="citas", registro_id=cita_id,
+            detalle={"origen": "pago_demo", "fecha": b.fecha, "hora": b.hora}, request=request)
     return {"ok": True, "cita_id": cita_id, "monto": monto, "referencia": b.referencia, "demo": True}
 
 @app.post("/api/pagos/{id}/verificar")
@@ -708,11 +1134,13 @@ def historial_pac(pid: int, u=Depends(need("admin", "especialista"))):
     return hist(pid)
 
 @app.post("/api/evaluaciones")
-def evaluar(b: EvalIn, u=Depends(need("admin", "especialista"))):
+def evaluar(b: EvalIn, request: Request, u=Depends(need("admin", "especialista"))):
     c = mi_cita(b.cita_id, u)
     id = run("INSERT INTO evaluaciones(cita_id,paciente_id,especialista_id,fecha,evaluacion,observaciones,indicaciones,progreso) VALUES(?,?,?,?,?,?,?,?)",
              (c["id"], c["paciente_id"], c["especialista_id"], c["fecha"], b.evaluacion, b.observaciones, b.indicaciones, b.progreso))
     if c["estado"] in ("pendiente", "confirmada"): run("UPDATE citas SET estado='atendida' WHERE id=?", (c["id"],))
+    auditar("evaluacion_creada", usuario=u, tabla="evaluaciones", registro_id=id,
+            detalle={"cita_id": c["id"], "paciente_id": c["paciente_id"], "progreso": b.progreso}, request=request)
     return {"id": id}
 
 @app.get("/api/tratamientos")
@@ -749,10 +1177,18 @@ def a_esp(u=Depends(need("admin"))):
                 "JOIN usuarios u ON u.id=e.usuario_id JOIN terapias t ON t.id=e.terapia_id ORDER BY u.nombre")
 
 @app.post("/api/admin/pacientes")
-def a_pac_new(p: Persona, u=Depends(need("admin"))): return crear_persona(p, "paciente")
+def a_pac_new(p: Persona, request: Request, u=Depends(need("admin"))):
+    r = crear_persona(p, "paciente")
+    auditar("usuario_creado", usuario=u, tabla="pacientes", registro_id=r["id"],
+            detalle={"email": p.email, "rol": "paciente"}, request=request)
+    return r
 
 @app.post("/api/admin/especialistas")
-def a_esp_new(p: Persona, u=Depends(need("admin"))): return crear_persona(p, "especialista")
+def a_esp_new(p: Persona, request: Request, u=Depends(need("admin"))):
+    r = crear_persona(p, "especialista")
+    auditar("usuario_creado", usuario=u, tabla="especialistas", registro_id=r["id"],
+            detalle={"email": p.email, "rol": "especialista"}, request=request)
+    return r
 
 # ---------- administradores (solo los crean otros administradores) ----------
 @app.get("/api/admin/admins")
@@ -760,15 +1196,17 @@ def a_adm(u=Depends(need("admin"))):
     return rows("SELECT id,nombre,email,telefono,activo FROM usuarios WHERE rol='admin' ORDER BY nombre")
 
 @app.post("/api/admin/admins")
-def a_adm_new(p: Persona, u=Depends(need("admin"))):
+def a_adm_new(p: Persona, request: Request, u=Depends(need("admin"))):
     if not p.password: raise HTTPException(422, "La contraseña es obligatoria")
     pw_ok(p.password)
     uid = run("INSERT INTO usuarios(nombre,email,pw,rol,telefono,activo) VALUES(?,?,?,?,?,?)",
               (p.nombre, p.email.lower(), hp(p.password), "admin", p.telefono, 1 if p.activo is None else p.activo))
+    auditar("admin_creado", usuario=u, tabla="usuarios", registro_id=uid,
+            detalle={"email": p.email}, request=request)
     return {"id": uid}
 
 @app.put("/api/admin/admins/{id}")
-def a_adm_up(id: int, p: Persona, u=Depends(need("admin"))):
+def a_adm_up(id: int, p: Persona, request: Request, u=Depends(need("admin"))):
     r = one("SELECT id,activo FROM usuarios WHERE id=? AND rol='admin'", (id,))
     if not r: raise HTTPException(404, "Administrador no encontrado")
     if r["activo"] and p.activo == 0 and id == u["id"]:
@@ -778,6 +1216,9 @@ def a_adm_up(id: int, p: Persona, u=Depends(need("admin"))):
     run("UPDATE usuarios SET nombre=?,email=?,telefono=?,activo=COALESCE(?,activo) WHERE id=?",
         (p.nombre, p.email.lower(), p.telefono, p.activo, id))
     if p.password: pw_ok(p.password); run("UPDATE usuarios SET pw=? WHERE id=?", (hp(p.password), id))
+    auditar("admin_actualizado", usuario=u, tabla="usuarios", registro_id=id,
+            detalle={"email": p.email, "activo": p.activo, "password_cambiada": bool(p.password)},
+            request=request)
     return {"ok": True}
 
 def persona_up(tabla, id, p: Persona):
@@ -791,23 +1232,38 @@ def persona_up(tabla, id, p: Persona):
     return {"ok": True}
 
 @app.put("/api/admin/pacientes/{id}")
-def a_pac_up(id: int, p: Persona, u=Depends(need("admin"))): return persona_up("pacientes", id, p)
+def a_pac_up(id: int, p: Persona, request: Request, u=Depends(need("admin"))):
+    r = persona_up("pacientes", id, p)
+    auditar("paciente_actualizado", usuario=u, tabla="pacientes", registro_id=id,
+            detalle={"email": p.email, "password_cambiada": bool(p.password)}, request=request)
+    return r
 
 @app.put("/api/admin/especialistas/{id}")
-def a_esp_up(id: int, p: Persona, u=Depends(need("admin"))): return persona_up("especialistas", id, p)
+def a_esp_up(id: int, p: Persona, request: Request, u=Depends(need("admin"))):
+    r = persona_up("especialistas", id, p)
+    auditar("especialista_actualizado", usuario=u, tabla="especialistas", registro_id=id,
+            detalle={"email": p.email, "telefono": p.telefono, "terapia_id": p.terapia_id,
+                     "password_cambiada": bool(p.password)}, request=request)
+    return r
 
 @app.delete("/api/admin/{tipo}/{id}")
-def a_desactivar(tipo: str, id: int, u=Depends(need("admin"))):
+def a_desactivar(tipo: str, id: int, request: Request, u=Depends(need("admin"))):
     if tipo == "admins":
         r = one("SELECT id,activo FROM usuarios WHERE id=? AND rol='admin'", (id,))
         if not r: raise HTTPException(404, "Administrador no encontrado")
         if id == u["id"]: raise HTTPException(422, "No puedes desactivar tu propia cuenta")
         if r["activo"] and one("SELECT COUNT(*) n FROM usuarios WHERE rol='admin' AND activo=1")["n"] <= 1:
             raise HTTPException(422, "Debe quedar al menos un administrador activo")
-        run("UPDATE usuarios SET activo=0 WHERE id=?", (id,)); return {"ok": True}
+        run("UPDATE usuarios SET activo=0 WHERE id=?", (id,))
+        auditar("admin_desactivado", usuario=u, tabla="usuarios", registro_id=id, request=request)
+        return {"ok": True}
     if tipo in ("pacientes", "especialistas"):  # se desactiva para conservar el historial clínico
-        run(f"UPDATE usuarios SET activo=0 WHERE id=(SELECT usuario_id FROM {tipo} WHERE id=?)", (id,)); return {"ok": True}
-    return borrar(tipo, id)
+        run(f"UPDATE usuarios SET activo=0 WHERE id=(SELECT usuario_id FROM {tipo} WHERE id=?)", (id,))
+        auditar("usuario_desactivado", usuario=u, tabla=tipo, registro_id=id, request=request)
+        return {"ok": True}
+    r = borrar(tipo, id)
+    auditar("admin_registro_eliminado", usuario=u, tabla=tipo, registro_id=id, request=request)
+    return r
 
 RES = {"terapias": ["nombre", "descripcion", "precio", "activo"], "servicios": ["nombre", "duracion_min", "activo"], "salas": ["nombre", "tipo", "activo"],
        "equipos": ["nombre", "sala_id", "estado", "prox_mantenimiento"], "horarios": ["especialista_id", "dia", "inicio", "fin"],
@@ -847,19 +1303,118 @@ def ocupacion(fecha: str = Query(pattern=FECHA), u=Depends(need("admin"))):
                           "(SELECT COUNT(*) FROM equipos q WHERE q.sala_id=s.id AND q.estado<>'operativo') eq_mant FROM salas s"),
             "uso": rows("SELECT sala_id,hora FROM citas WHERE fecha=? AND estado<>'cancelada'", (fecha,))}
 
+def _fecha_auditoria():
+    """Devuelve la columna de fecha real (creado_en en MariaDB, creado en SQLite)."""
+    if MYSQL:
+        return "creado_en"
+    return "creado" if "creado" in _columnas_sqlite("logs_auditoria") else "creado_en"
+
+@app.get("/api/admin/auditoria")
+def admin_auditoria(accion: Optional[str] = None, usuario_id: Optional[int] = None,
+                    q: Optional[str] = None, desde: Optional[str] = Query(None, pattern=FECHA),
+                    hasta: Optional[str] = Query(None, pattern=FECHA),
+                    limite: int = Query(100, ge=1, le=500), pagina: int = Query(1, ge=1),
+                    u=Depends(need("admin"))):
+    fc = _fecha_auditoria()
+    where, args = ["1=1"], []
+    if accion:
+        where.append("l.accion=?"); args.append(accion)
+    if usuario_id:
+        where.append("l.usuario_id=?"); args.append(usuario_id)
+    if desde:
+        where.append("l.%s >= ?" % fc); args.append(desde + " 00:00:00")
+    if hasta:
+        where.append("l.%s <= ?" % fc); args.append(hasta + " 23:59:59")
+    if q:
+        like = "%" + q.strip() + "%"
+        where.append("(l.accion LIKE ? OR l.detalle LIKE ? OR us.nombre LIKE ? OR us.email LIKE ?)")
+        args.extend([like, like, like, like])
+    w = " AND ".join(where)
+    total = one("SELECT COUNT(*) n FROM logs_auditoria l LEFT JOIN usuarios us ON us.id=l.usuario_id "
+                "WHERE " + w, args)["n"]
+    items = rows("SELECT l.id,l.usuario_id,l.accion,l.tabla_afectada,l.registro_id,l.detalle,l.ip_origen,"
+                 "l.%s fecha,us.nombre usuario,us.email correo FROM logs_auditoria l "
+                 "LEFT JOIN usuarios us ON us.id=l.usuario_id WHERE %s "
+                 "ORDER BY l.%s DESC,l.id DESC LIMIT ? OFFSET ?" % (fc, w, fc),
+                 [*args, limite, (pagina - 1) * limite])
+    return {"total": total, "pagina": pagina, "limite": limite, "items": items}
+
+@app.get("/api/admin/auditoria/acciones")
+def admin_auditoria_acciones(u=Depends(need("admin"))):
+    return rows("SELECT accion,COUNT(*) n FROM logs_auditoria GROUP BY accion ORDER BY accion")
+
+@app.get("/api/admin/riesgo")
+def admin_riesgo(dias: Optional[int] = Query(None, ge=1, le=3650),
+                 ausencias: Optional[int] = Query(None, ge=1, le=100),
+                 u=Depends(need("admin"))):
+    """Pacientes con riesgo de fuga por inactividad o inasistencias."""
+    dias_umbral = dias or RIESGO_DIAS_UMBRAL
+    aus_umbral = ausencias or RIESGO_AUSENCIAS_UMBRAL
+    hoy = dt.date.today()
+    base = rows(
+        "SELECT p.id,u.nombre,u.email,u.telefono,"
+        "(SELECT MAX(c.fecha) FROM citas c WHERE c.paciente_id=p.id AND c.estado='atendida') ultima_asistencia,"
+        "(SELECT COUNT(*) FROM citas c WHERE c.paciente_id=p.id AND c.estado='ausente') ausencias,"
+        "(SELECT COUNT(*) FROM citas c WHERE c.paciente_id=p.id AND c.estado<>'cancelada') total_citas,"
+        "(SELECT MIN(c.fecha) FROM citas c WHERE c.paciente_id=p.id AND c.estado IN ('pendiente','confirmada') "
+        "AND c.fecha>=?) proxima_cita "
+        "FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE u.activo=1", (hoy.isoformat(),))
+    resultado = []
+    for p in base:
+        ultima = str(p["ultima_asistencia"])[:10] if p["ultima_asistencia"] else None
+        dias_sin = None
+        if ultima:
+            try:
+                dias_sin = (hoy - dt.date.fromisoformat(ultima)).days
+            except ValueError:
+                dias_sin = None
+        motivos = []
+        if dias_sin is not None and dias_sin >= dias_umbral:
+            motivos.append("Sin asistencia hace %d días" % dias_sin)
+        if not ultima and p["total_citas"]:
+            motivos.append("Sin asistencias registradas")
+        if p["ausencias"] >= aus_umbral:
+            motivos.append("%d inasistencias" % p["ausencias"])
+        if not motivos:
+            continue
+        if (p["ausencias"] >= aus_umbral or (not ultima and p["total_citas"])
+                or (dias_sin is not None and dias_sin >= dias_umbral)):
+            riesgo = "alto"
+        elif (dias_sin is not None and dias_sin >= max(1, dias_umbral // 2)) or p["ausencias"] > 0:
+            riesgo = "medio"
+        else:
+            riesgo = "bajo"
+        resultado.append({**p, "ultima_asistencia": ultima, "dias_sin_asistencia": dias_sin,
+                          "proxima_cita": str(p["proxima_cita"])[:10] if p["proxima_cita"] else None,
+                          "riesgo": riesgo, "motivos": motivos})
+    resultado.sort(key=lambda x: ({"alto": 0, "medio": 1, "bajo": 2}[x["riesgo"]],
+                                  -(x["ausencias"] or 0), -(x["dias_sin_asistencia"] or 0)))
+    return {"dias_umbral": dias_umbral, "ausencias_umbral": aus_umbral,
+            "total": len(resultado), "pacientes": resultado}
+
 @app.get("/api/admin/{r}")
 def a_list(r: str, u=Depends(need("admin"))):
     if r not in RES: raise HTTPException(404, "Recurso desconocido")
     return rows(LIST.get(r, f"SELECT * FROM {r}"))
 
 @app.post("/api/admin/{r}")
-def a_new(r: str, d: dict, u=Depends(need("admin"))):
+def a_new(r: str, d: dict, request: Request, u=Depends(need("admin"))):
     d = datos(r, d); k = list(d)
-    return {"id": run(f"INSERT INTO {r}({','.join(k)}) VALUES({','.join('?' * len(k))})", [d[x] for x in k])}
+    rid = run(f"INSERT INTO {r}({','.join(k)}) VALUES({','.join('?' * len(k))})", [d[x] for x in k])
+    auditar("precio_creado" if r == "terapias" else "admin_registro_creado", usuario=u, tabla=r,
+            registro_id=rid, detalle=d if r == "terapias" else None, request=request)
+    return {"id": rid}
 
 @app.put("/api/admin/{r}/{id}")
-def a_up(r: str, id: int, d: dict, u=Depends(need("admin"))):
-    d = datos(r, d); run(f"UPDATE {r} SET {','.join(k + '=?' for k in d)} WHERE id=?", [*d.values(), id]); return {"ok": True}
+def a_up(r: str, id: int, d: dict, request: Request, u=Depends(need("admin"))):
+    anterior = one(f"SELECT * FROM {r} WHERE id=?", (id,)) if r == "terapias" else None
+    d = datos(r, d); run(f"UPDATE {r} SET {','.join(k + '=?' for k in d)} WHERE id=?", [*d.values(), id])
+    if r == "terapias":
+        auditar("precio_actualizado", usuario=u, tabla=r, registro_id=id,
+                detalle={"anterior": dict(anterior) if anterior else None, "nuevo": d}, request=request)
+    else:
+        auditar("admin_registro_actualizado", usuario=u, tabla=r, registro_id=id, detalle=d, request=request)
+    return {"ok": True}
 
 def borrar(r, id):
     if r not in RES: raise HTTPException(404, "Recurso desconocido")
@@ -870,6 +1425,14 @@ def borrar(r, id):
     return {"ok": True}
 
 # ---------- datos de demostración ----------
+def _seed_password(variable, email):
+    valor = os.getenv(variable, "").strip()
+    if valor:
+        return valor
+    valor = secrets.token_urlsafe(12)
+    print("[seed] %s: contraseña temporal %s (define %s para fijarla)" % (email, valor, variable))
+    return valor
+
 def seed():
     d0 = dt.date.today(); f = lambda n: (d0 + dt.timedelta(days=n)).isoformat()
     # Catálogo copiado de la BD anterior del proyecto: especialidades y servicios.
@@ -879,8 +1442,11 @@ def seed():
         run("INSERT INTO terapias(nombre,descripcion) VALUES(?,?)", (a, b))
     for n, m in [("Fisioterapia", 30), ("Masoterapia", 45)]:
         run("INSERT INTO servicios(nombre,duracion_min) VALUES(?,?)", (n, m))
-    run("INSERT INTO usuarios(nombre,email,pw,rol) VALUES(?,?,?,?)", ("Administración MOOVA", "admin@moova.pe", hp(os.getenv("ADMIN_PASSWORD", "Admin123!")), "admin"))
-    dpw = hp("Doctor123!")
+    admin_pw = _seed_password("ADMIN_PASSWORD", "admin@moova.pe")
+    doctor_pw = _seed_password("SEED_DOCTOR_PASSWORD", "dra.quispe@moova.pe")
+    paciente_pw = _seed_password("SEED_PACIENTE_PASSWORD", "paciente@moova.pe")
+    run("INSERT INTO usuarios(nombre,email,pw,rol) VALUES(?,?,?,?)", ("Administración MOOVA", "admin@moova.pe", hp(admin_pw), "admin"))
+    dpw = hp(doctor_pw)
     for n, em, t, cmp, bio in [("Dra. Lucía Quispe", "dra.quispe@moova.pe", 1, "CTMP 10234", "Especialista en lesiones de rodilla y columna. 9 años de experiencia."),
                                ("Lic. Marco Huamán", "marco.huaman@moova.pe", 2, "CTMP 11877", "Neurorehabilitación del adulto, marcha y equilibrio."),
                                ("Lic. Andrea Rojas", "andrea.rojas@moova.pe", 3, "CTMP 12456", "Readaptación deportiva y prevención de recaídas."),
@@ -894,7 +1460,7 @@ def seed():
     for n, s, e, m in [("Ultrasonido terapéutico", 1, "operativo", f(60)), ("Electroestimulador TENS", 1, "operativo", f(5)), ("Barras paralelas", 3, "operativo", f(90)),
                        ("Cinta de marcha", 3, "mantenimiento", f(3)), ("Láser terapéutico", 2, "operativo", f(45)), ("Exoesqueleto de marcha", 4, "operativo", f(30))]:
         run("INSERT INTO equipos(nombre,sala_id,estado,prox_mantenimiento) VALUES(?,?,?,?)", (n, s, e, m))
-    ppw = hp("Paciente123!")
+    ppw = hp(paciente_pw)
     for n, em, dni in [("Carlos Mendoza", "paciente@moova.pe", "72345678"), ("Rosa Paucar", "rosa.paucar@moova.pe", "41234567")]:
         uid = run("INSERT INTO usuarios(nombre,email,pw,rol,telefono) VALUES(?,?,?,?,?)", (n, em, ppw, "paciente", "964000111"))
         run("INSERT INTO pacientes(usuario_id,dni) VALUES(?,?)", (uid, dni))
@@ -911,24 +1477,40 @@ CREATE TABLE IF NOT EXISTS `pagos` (
   `id` INT NOT NULL AUTO_INCREMENT, `cita_id` INT NOT NULL, `paciente_id` INT NOT NULL,
   `metodo` VARCHAR(20) NOT NULL, `monto` DECIMAL(10,2) NOT NULL,
   `referencia` VARCHAR(80) NOT NULL, `cobro_id` VARCHAR(120) DEFAULT NULL,
-  `estado` ENUM('pendiente','pagado') NOT NULL DEFAULT 'pendiente',
+  `estado` ENUM('pendiente','pagado','vencido') NOT NULL DEFAULT 'pendiente',
   `transaccion_id` VARCHAR(120) DEFAULT NULL,
   `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, `pagado_en` DATETIME DEFAULT NULL,
+  `vencido_en` DATETIME DEFAULT NULL,
   PRIMARY KEY (`id`), UNIQUE KEY `uq_pagos_referencia` (`referencia`), KEY `idx_pagos_cita` (`cita_id`),
+  KEY `idx_pagos_estado_creado` (`estado`,`creado`),
   CONSTRAINT `fk_pagos_cita` FOREIGN KEY (`cita_id`) REFERENCES `citas` (`id`),
   CONSTRAINT `fk_pagos_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 """
 
+def _columnas_mysql(tabla):
+    return {r["COLUMN_NAME"]: r for r in rows(
+        "SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (tabla,))}
+
+def _indice_mysql(tabla, nombre):
+    return bool(one("SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() "
+                    "AND TABLE_NAME=? AND INDEX_NAME=?", (tabla, nombre)))
+
+def _columnas_sqlite(tabla):
+    return {r["name"] for r in rows("PRAGMA table_info(%s)" % tabla)}
+
 def migrar_pagos():
-    """Agrega lo nuevo a una base ya existente sin borrar datos."""
+    """Agrega lo nuevo a una base ya existente sin borrar datos.
+
+    Es idempotente y se ejecuta al arrancar. Funciona igual en MariaDB y en
+    SQLite: solo agrega columnas, índices o amplía el ENUM de pagos.
+    """
     if MYSQL:
         if not one("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
                    "AND TABLE_NAME='terapias' AND COLUMN_NAME='precio'"):
             run("ALTER TABLE terapias ADD COLUMN precio DECIMAL(10,2) NOT NULL DEFAULT 60.00")
-        cols = {r["COLUMN_NAME"] for r in rows(
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='pagos'")}
+        cols = _columnas_mysql("pagos")
         if cols and "metodo" not in cols:
             # Tabla `pagos` del esquema anterior (metodo_pago / historial_citas).
             # Se conserva con otro nombre y se crea la nueva; no se pierden filas.
@@ -938,9 +1520,83 @@ def migrar_pagos():
                 legacy = "pagos_legacy_" + dt.datetime.now().strftime("%Y%m%d%H%M%S")
             run("RENAME TABLE `pagos` TO `%s`" % legacy)
             with conn() as c: c.executescript(PAGOS_DDL_MYSQL)
+            cols = _columnas_mysql("pagos")
+        if cols:
+            tipo_estado = (cols.get("estado") or {}).get("COLUMN_TYPE", "")
+            if "vencido" not in tipo_estado:
+                run("ALTER TABLE pagos MODIFY COLUMN estado ENUM('pendiente','pagado','vencido') "
+                    "NOT NULL DEFAULT 'pendiente'")
+            if "vencido_en" not in cols:
+                run("ALTER TABLE pagos ADD COLUMN vencido_en DATETIME DEFAULT NULL")
+            if not _indice_mysql("pagos", "idx_pagos_estado_creado"):
+                run("ALTER TABLE pagos ADD KEY idx_pagos_estado_creado(estado,creado)")
+        ccols = _columnas_mysql("citas")
+        if ccols:
+            if "recordatorio_enviado" not in ccols:
+                run("ALTER TABLE citas ADD COLUMN recordatorio_enviado TINYINT(1) NOT NULL DEFAULT 0")
+            if "recordatorio_enviado_en" not in ccols:
+                run("ALTER TABLE citas ADD COLUMN recordatorio_enviado_en DATETIME DEFAULT NULL")
+            if "recordatorio_error" not in ccols:
+                run("ALTER TABLE citas ADD COLUMN recordatorio_error VARCHAR(255) DEFAULT NULL")
+            if not _indice_mysql("citas", "idx_citas_recordatorio"):
+                run("ALTER TABLE citas ADD KEY idx_citas_recordatorio(fecha,estado,recordatorio_enviado)")
+        # Tablas de auditoría/notificaciones creadas por instalaciones antiguas.
+        lcols = _columnas_mysql("logs_auditoria")
+        if lcols:
+            for col, ddl in (("usuario_id", "INT DEFAULT NULL"),
+                             ("tabla_afectada", "VARCHAR(50) DEFAULT NULL"),
+                             ("registro_id", "INT DEFAULT NULL"),
+                             ("detalle", "TEXT"),
+                             ("ip_origen", "VARCHAR(45) DEFAULT NULL")):
+                if col not in lcols:
+                    run("ALTER TABLE logs_auditoria ADD COLUMN `%s` %s" % (col, ddl))
+            if "creado_en" in lcols and not _indice_mysql("logs_auditoria", "idx_logs_auditoria_creado"):
+                run("ALTER TABLE logs_auditoria ADD KEY idx_logs_auditoria_creado(creado_en)")
+            if not _indice_mysql("logs_auditoria", "idx_logs_auditoria_accion"):
+                run("ALTER TABLE logs_auditoria ADD KEY idx_logs_auditoria_accion(accion)")
+        ncols = _columnas_mysql("notificaciones")
+        if ncols:
+            if "cita_web_id" not in ncols:
+                run("ALTER TABLE notificaciones ADD COLUMN cita_web_id INT DEFAULT NULL")
+            if not _indice_mysql("notificaciones", "idx_notificaciones_cita"):
+                run("ALTER TABLE notificaciones ADD KEY idx_notificaciones_cita(cita_id)")
     else:
-        if "precio" not in [r["name"] for r in rows("PRAGMA table_info(terapias)")]:
+        tcols = _columnas_sqlite("terapias")
+        if "precio" not in tcols:
             run("ALTER TABLE terapias ADD COLUMN precio REAL NOT NULL DEFAULT 60")
+        ccols = _columnas_sqlite("citas")
+        if "recordatorio_enviado" not in ccols:
+            run("ALTER TABLE citas ADD COLUMN recordatorio_enviado INTEGER NOT NULL DEFAULT 0")
+        if "recordatorio_enviado_en" not in ccols:
+            run("ALTER TABLE citas ADD COLUMN recordatorio_enviado_en TEXT")
+        if "recordatorio_error" not in ccols:
+            run("ALTER TABLE citas ADD COLUMN recordatorio_error TEXT")
+        pcols = _columnas_sqlite("pagos")
+        if pcols and "metodo" not in pcols:
+            # `pagos` del esquema anterior en SQLite: se conserva con otro nombre.
+            legacy = "pagos_legacy"
+            if _columnas_sqlite(legacy):
+                legacy = "pagos_legacy_" + dt.datetime.now().strftime("%Y%m%d%H%M%S")
+            run("ALTER TABLE pagos RENAME TO %s" % legacy)
+            with conn() as c: c.executescript(SCHEMA)
+            pcols = _columnas_sqlite("pagos")
+        for col, ddl in (("cobro_id", "TEXT"), ("transaccion_id", "TEXT"),
+                         ("pagado_en", "TEXT"), ("creado", "TEXT"), ("vencido_en", "TEXT")):
+            if col not in pcols:
+                run("ALTER TABLE pagos ADD COLUMN %s %s" % (col, ddl))
+        lcols = _columnas_sqlite("logs_auditoria")
+        for col, ddl in (("usuario_id", "INTEGER"), ("tabla_afectada", "TEXT"),
+                         ("registro_id", "INTEGER"), ("detalle", "TEXT"), ("ip_origen", "TEXT")):
+            if col not in lcols:
+                run("ALTER TABLE logs_auditoria ADD COLUMN %s %s" % (col, ddl))
+        ncols = _columnas_sqlite("notificaciones")
+        if "cita_web_id" not in ncols:
+            run("ALTER TABLE notificaciones ADD COLUMN cita_web_id INTEGER")
+        with conn() as c:
+            c.execute("CREATE INDEX IF NOT EXISTS ix_citas_recordatorio ON citas(fecha,estado,recordatorio_enviado)")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_pagos_estado_creado ON pagos(estado,creado)")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_logs_auditoria_accion ON logs_auditoria(accion)")
+
 
 if not MYSQL and os.path.dirname(DB): os.makedirs(os.path.dirname(DB), exist_ok=True)
 with conn() as c:
@@ -949,6 +1605,59 @@ with conn() as c:
         for trig in MYSQL_TRIGGERS: c.execute(trig)
 migrar_pagos()
 if os.getenv("SEED_DEMO", "1") == "1" and not one("SELECT 1 FROM usuarios"): seed()
+
+def _bucle_pagos_vencidos():
+    """Ejecuta la liberación de pagos vencidos cada N minutos."""
+    while not _scheduler_stop.is_set():
+        try:
+            liberar_pagos_vencidos()
+        except Exception:
+            logger.exception("Error al liberar pagos vencidos")
+        if _scheduler_stop.wait(PAGOS_VENCIDOS_INTERVALO_MIN * 60):
+            break
+
+def _bucle_recordatorios():
+    """Envía recordatorios SMS cada N minutos (la función respeta la hora)."""
+    while not _scheduler_stop.is_set():
+        try:
+            enviar_recordatorios()
+        except Exception:
+            logger.exception("Error al enviar recordatorios SMS")
+        if _scheduler_stop.wait(RECORDATORIO_INTERVALO_MIN * 60):
+            break
+
+def iniciar_scheduler():
+    """Arranca los jobs de fondo (idempotente y desactivable por entorno)."""
+    global _scheduler_started
+    if _DISABLE_SCHEDULER:
+        logger.info("Scheduler desactivado por DISABLE_SCHEDULER=1")
+        return
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        _scheduler_stop.clear()
+        if PAGOS_VENCIDOS_ENABLED:
+            t = threading.Thread(target=_bucle_pagos_vencidos, name="pagos-vencidos", daemon=True)
+            t.start()
+            _scheduler_threads.append(t)
+        if RECORDATORIOS_ENABLED and (sms.configurado() or sms.dry_run()):
+            t = threading.Thread(target=_bucle_recordatorios, name="recordatorios-sms", daemon=True)
+            t.start()
+            _scheduler_threads.append(t)
+        else:
+            logger.info("Recordatorios SMS desactivados (RECORDATORIOS_ENABLED/token TextBee)")
+        _scheduler_started = True
+
+def detener_scheduler():
+    """Detiene los hilos del scheduler al apagar la aplicación."""
+    global _scheduler_started
+    with _scheduler_lock:
+        _scheduler_stop.set()
+        hilos = list(_scheduler_threads)
+        _scheduler_threads.clear()
+        _scheduler_started = False
+    for t in hilos:
+        t.join(timeout=5)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Imágenes de la clínica (banner del INICIO, etc.) se sirven desde /imagenes/.

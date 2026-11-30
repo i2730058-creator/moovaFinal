@@ -15,9 +15,10 @@
 -- AVISO: el bloque DROP borra las tablas si ya existen. Coméntalo si vas a
 -- importar sobre una base con datos que quieras conservar.
 --
--- SEGURIDAD: este archivo incluye cuentas de demostración. Cámbialas antes
--- de usar esto con datos reales. Están guardadas como PBKDF2-SHA256 con sal,
--- igual que en la app (main.py: hp()).
+-- SEGURIDAD: las cuentas de demostración se insertan con un hash inválido
+-- ('!'), por lo que no tienen contraseña utilizable. Define contraseñas
+-- propias al crear la base o restablécelas desde la app/panel. No hay
+-- credenciales fijas en este archivo.
 -- =====================================================================
 
 SET NAMES utf8mb4;
@@ -26,6 +27,9 @@ SET FOREIGN_KEY_CHECKS = 0;
 DROP TABLE IF EXISTS `evaluaciones`;
 DROP TABLE IF EXISTS `tratamientos`;
 DROP TABLE IF EXISTS `citas`;
+DROP TABLE IF EXISTS `pagos`;
+DROP TABLE IF EXISTS `logs_auditoria`;
+DROP TABLE IF EXISTS `notificaciones`;
 DROP TABLE IF EXISTS `equipos`;
 DROP TABLE IF EXISTS `salas`;
 DROP TABLE IF EXISTS `horarios`;
@@ -148,9 +152,13 @@ CREATE TABLE `citas` (
   `hora` CHAR(5) NOT NULL COMMENT 'HH:MM',
   `motivo` VARCHAR(300) DEFAULT NULL,
   `estado` ENUM('pendiente','confirmada','atendida','cancelada','ausente') NOT NULL DEFAULT 'pendiente',
+  `recordatorio_enviado` TINYINT(1) NOT NULL DEFAULT 0,
+  `recordatorio_enviado_en` DATETIME DEFAULT NULL,
+  `recordatorio_error` VARCHAR(255) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_citas_fecha` (`fecha`),
   KEY `idx_citas_estado` (`estado`),
+  KEY `idx_citas_recordatorio` (`fecha`,`estado`,`recordatorio_enviado`),
   KEY `idx_citas_paciente` (`paciente_id`),
   KEY `idx_citas_especialista` (`especialista_id`),
   CONSTRAINT `fk_citas_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
@@ -281,15 +289,45 @@ CREATE TABLE `pagos` (
   `monto` DECIMAL(10,2) NOT NULL,
   `referencia` VARCHAR(80) NOT NULL,
   `cobro_id` VARCHAR(120) DEFAULT NULL,
-  `estado` ENUM('pendiente','pagado') NOT NULL DEFAULT 'pendiente',
+  `estado` ENUM('pendiente','pagado','vencido') NOT NULL DEFAULT 'pendiente',
   `transaccion_id` VARCHAR(120) DEFAULT NULL,
   `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `pagado_en` DATETIME DEFAULT NULL,
+  `vencido_en` DATETIME DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_pagos_referencia` (`referencia`),
   KEY `idx_pagos_cita` (`cita_id`),
+  KEY `idx_pagos_estado_creado` (`estado`,`creado`),
   CONSTRAINT `fk_pagos_cita` FOREIGN KEY (`cita_id`) REFERENCES `citas` (`id`),
   CONSTRAINT `fk_pagos_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `logs_auditoria` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `usuario_id` INT DEFAULT NULL,
+  `accion` VARCHAR(100) NOT NULL,
+  `tabla_afectada` VARCHAR(50) DEFAULT NULL,
+  `registro_id` INT DEFAULT NULL,
+  `detalle` TEXT,
+  `ip_origen` VARCHAR(45) DEFAULT NULL,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_logs_auditoria_creado` (`creado_en`),
+  KEY `idx_logs_auditoria_accion` (`accion`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `notificaciones` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `paciente_id` INT NOT NULL,
+  `cita_id` INT DEFAULT NULL,
+  `canal` ENUM('sms','whatsapp','email') NOT NULL,
+  `tipo` VARCHAR(50) NOT NULL,
+  `enviado_en` DATETIME DEFAULT NULL,
+  `estado` ENUM('enviado','fallido','pendiente') NOT NULL,
+  `cita_web_id` INT DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_notificaciones_cita` (`cita_id`),
+  KEY `idx_notificaciones_estado` (`estado`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;
@@ -308,13 +346,13 @@ INSERT INTO `servicios` (`id`,`nombre`,`duracion_min`,`activo`) VALUES
   (2,'Masoterapia',45,1);
 
 INSERT INTO `usuarios` (`id`,`nombre`,`email`,`pw`,`rol`,`telefono`,`activo`) VALUES
-  (1,'Administración MOOVA','admin@moova.pe','65d4195eba12f302$02f88e6cdb58817ba75f6ac82b8225a0ab5b44c3649cb65fc4fb09ed054941bf','admin',NULL,1),
-  (2,'Dra. Lucía Quispe','dra.quispe@moova.pe','25f507fb3dde8a59$9495f27c80f1014cb717c1ad6686b257169fcefb159fa899594aed199600dc3e','especialista',NULL,1),
-  (3,'Lic. Marco Huamán','marco.huaman@moova.pe','25f507fb3dde8a59$9495f27c80f1014cb717c1ad6686b257169fcefb159fa899594aed199600dc3e','especialista',NULL,1),
-  (4,'Lic. Andrea Rojas','andrea.rojas@moova.pe','25f507fb3dde8a59$9495f27c80f1014cb717c1ad6686b257169fcefb159fa899594aed199600dc3e','especialista',NULL,1),
-  (5,'Lic. Diego Salas','diego.salas@moova.pe','25f507fb3dde8a59$9495f27c80f1014cb717c1ad6686b257169fcefb159fa899594aed199600dc3e','especialista',NULL,1),
-  (6,'Carlos Mendoza','paciente@moova.pe','6086a23408d59843$4d8f3dbece25599215c6d2512fe6e1f017fe65b30214c414e5e095669ebd04e9','paciente','964000111',1),
-  (7,'Rosa Paucar','rosa.paucar@moova.pe','6086a23408d59843$4d8f3dbece25599215c6d2512fe6e1f017fe65b30214c414e5e095669ebd04e9','paciente','964000111',1);
+  (1,'Administración MOOVA','admin@moova.pe','!','admin',NULL,1),
+  (2,'Dra. Lucía Quispe','dra.quispe@moova.pe','!','especialista',NULL,1),
+  (3,'Lic. Marco Huamán','marco.huaman@moova.pe','!','especialista',NULL,1),
+  (4,'Lic. Andrea Rojas','andrea.rojas@moova.pe','!','especialista',NULL,1),
+  (5,'Lic. Diego Salas','diego.salas@moova.pe','!','especialista',NULL,1),
+  (6,'Carlos Mendoza','paciente@moova.pe','!','paciente','964000111',1),
+  (7,'Rosa Paucar','rosa.paucar@moova.pe','!','paciente','964000111',1);
 
 INSERT INTO `especialistas` (`id`,`usuario_id`,`terapia_id`,`cmp`,`bio`) VALUES
   (1,2,1,'CTMP 10234','Especialista en lesiones de rodilla y columna. 9 años de experiencia.'),

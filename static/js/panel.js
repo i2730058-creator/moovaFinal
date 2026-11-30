@@ -90,7 +90,7 @@ async function vTrat(el){
   wire(el,d,{e:t=>formulario("Editar tratamiento",F.filter(f=>!/_id$/.test(f.n)),async v=>{await api("/tratamientos/"+t.id,"PUT",v);toast("Actualizado");recargar()},t),d:async t=>{if(confirm("¿Eliminar este tratamiento?")){await api("/tratamientos/"+t.id,"DELETE");toast("Eliminado");recargar()}}})}
 
 /* ---------------- Personas (pacientes y especialistas) ---------------- */
-const PF=(esp,T)=>[{n:"nombre",l:"Nombre completo",r:1},{n:"email",l:"Correo",t:"email",r:1},{n:"password",l:"Contraseña (nueva)",t:"password",x:'minlength="8" autocomplete="new-password"'},{n:"telefono",l:"Teléfono",x:'pattern="[0-9+ ]{6,15}"'},
+const PF=(esp,T)=>[{n:"nombre",l:"Nombre completo",r:1},{n:"email",l:"Correo",t:"email",r:1},{n:"password",l:"Contraseña (nueva)",t:"password",x:'minlength="8" autocomplete="new-password"'},{n:"telefono",l:esp?"Teléfono (SMS)":"Teléfono",x:'pattern="[0-9+ ]{6,15}"'},
   ...(esp?[{n:"terapia_id",l:"Especialidad",t:"select",num:1,o:T.map(t=>[t.id,t.nombre])},{n:"cmp",l:"Colegiatura"},{n:"bio",l:"Presentación",t:"textarea"}]:[{n:"dni",l:"DNI",x:'pattern="\\d{8}"'},{n:"nacimiento",l:"Fecha de nacimiento",t:"date"},{n:"direccion",l:"Dirección"}]),{n:"activo",l:"Estado",t:"select",num:1,o:[[1,"Activo"],[0,"Inactivo"]]}];
 async function personas(el,tipo){
   const adm=PANEL.rol==="admin",esp=tipo==="especialistas",d=await api(adm?"/admin/"+tipo:"/pacientes"),T=esp?S.pub.terapias:[];

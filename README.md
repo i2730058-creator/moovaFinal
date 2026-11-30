@@ -106,11 +106,26 @@ Variables principales:
 | `DB_PATH` | Archivo SQLite cuando no hay `DB_HOST` (por defecto `moova.db`). |
 | `APISPERU_TOKEN` | Token de ApisPeru, **solo en el backend**, para autocompletar nombre desde DNI. |
 | `ADMIN_PASSWORD` | Contraseña del administrador inicial si la base está vacía. |
+| `SEED_DOCTOR_PASSWORD`, `SEED_PACIENTE_PASSWORD` | Contraseñas iniciales de las cuentas demo de especialista/paciente. |
 | `SEED_DEMO` | `1` (por defecto) crea datos de ejemplo si no hay usuarios. Poner `0` para no sembrar. |
 | `PAGOS_DEMO` | `1` habilita el QR de prueba; `0` lo desactiva. |
 | `PAGO_ADELANTO` | Fracción del total a pagar por adelantado (ej. `0.5` = 50%). |
 | `PAYMENTS_WEBHOOK_SECRET` | Secreto HMAC para validar webhooks de Yape/Plin. |
 | `YAPE_*`, `PLIN_*`, `NIUBIZ_*` | Credenciales de pasarelas reales, descritas en [PAYMENTS.md](PAYMENTS.md). |
+| `APP_ENV` | `production` activa HSTS; en desarrollo déjalo en `development`. |
+| `TRUST_PROXY` | `1` solo detrás de un proxy de confianza; usa el primer `X-Forwarded-For`. |
+| `DOCS_ENABLED` | `1` expone `/docs` y `/openapi.json`, siempre con token de administrador. |
+| `LOGIN_MAX_INTENTOS`, `LOGIN_VENTANA_MIN`, `LOGIN_BLOQUEO_MIN` | Límite de login por IP y correo (5 intentos/10 min, bloqueo 15 min por defecto). |
+| `PAGOS_VENCIDOS_ENABLED`, `PAGO_VENCIMIENTO_HORAS` | Job de pagos impagos y plazo antes de marcarlos `vencido`. |
+| `PAGO_VENCIDO_CANCELA_CONFIRMADAS` | `1` también libera citas `confirmada` impagas (por defecto solo `pendiente`). |
+| `PAGOS_VENCIDOS_INTERVALO_MIN` | Cada cuántos minutos corre el job de pagos vencidos (60 por defecto). |
+| `RECORDATORIOS_ENABLED`, `RECORDATORIO_HORA` | Recordatorios SMS de las citas de mañana (apagados sin token TextBee). |
+| `RECORDATORIO_INTERVALO_MIN` | Cada cuántos minutos el scheduler revisa recordatorios pendientes. |
+| `SMS_TERAPEUTA_ENABLED` | Envía SMS al terapeuta al reprogramar o cancelar una cita. |
+| `TEXTBEE_API_KEY`, `TEXTBEE_DEVICE_ID`, `TEXTBEE_API_URL` | Credenciales del proveedor SMS. |
+| `SMS_DRY_RUN` | `1` simula los SMS sin llamar a TextBee (tests). |
+| `RIESGO_DIAS_UMBRAL`, `RIESGO_AUSENCIAS_UMBRAL` | Umbrales del reporte de riesgo de fuga (30 días / 2 inasistencias). |
+| `DISABLE_SCHEDULER` | `1` desactiva los hilos de fondo; los tests lo usan siempre. |
 
 Ejemplo en PowerShell:
 
@@ -123,6 +138,11 @@ $env:DB_PORT="3306"
 $env:APISPERU_TOKEN="..."
 $env:PAGOS_DEMO="1"
 $env:PAGO_ADELANTO="0.5"
+$env:ADMIN_PASSWORD="una-clave-larga-y-unica"
+$env:APP_ENV="development"
+$env:RECORDATORIOS_ENABLED="0"
+$env:TEXTBEE_API_KEY=""
+$env:TEXTBEE_DEVICE_ID=""
 uvicorn main:app --reload
 ```
 
@@ -164,9 +184,12 @@ Cuentas de ejemplo cuando la base está vacía (`SEED_DEMO=1`):
 | `dra.quispe@moova.pe` | Especialista |
 | `paciente@moova.pe` | Paciente |
 
-Sus contraseñas son valores de desarrollo definidos en `seed()` y en
-`ADMIN_PASSWORD`; **cámbialas antes de usar datos reales**. No se documentan
-contraseñas fijas en este repositorio.
+El seed no contiene contraseñas fijas: toma `ADMIN_PASSWORD`,
+`SEED_DOCTOR_PASSWORD` y `SEED_PACIENTE_PASSWORD`. Si alguna falta, genera una
+contraseña temporal aleatoria y la imprime una sola vez en la consola del
+servidor. Cámbiala desde **Mi cuenta** después del primer acceso.
+`moova_mysql.sql` inserta las cuentas demo con el hash inválido `!`, por lo que
+no permiten iniciar sesión hasta que se les asigne una contraseña.
 
 El perfil del paciente es de solo lectura para nombre, DNI, correo, teléfono y
 nacimiento: solo puede cambiar su **dirección** y su **contraseña**. Cualquier
@@ -195,7 +218,7 @@ HTML y su propio archivo de pestañas:
 | `static/index.html` | Público | Servicios, Profesionales, Instalaciones, Beneficios, Ubicación, Preguntas, Contacto. |
 | `static/paciente.html` | Paciente | Mis citas, Tratamiento, Historial, Mis datos. |
 | `static/especialista.html` | Especialista | Citas de hoy, Agenda, Pacientes, Tratamientos, Historial, Mi cuenta. |
-| `static/admin.html` | Administrador | Resumen, Citas, Pacientes, Especialistas, Administradores, Horarios, Tratamientos, Salas y equipos, Terapias y precios, Mensajes, Mi cuenta. |
+| `static/admin.html` | Administrador | Resumen, Citas, Pacientes, Especialistas, Administradores, Horarios, Tratamientos, Salas y equipos, Terapias y precios, Mensajes, Auditoría, Riesgo de fuga, Mi cuenta. |
 
 Archivos compartidos:
 
@@ -235,6 +258,7 @@ El token se guarda en `sesiones` y caduca a los 7 días.
 | PUT | `/api/yo/direccion` | Dirección del paciente. |
 | PUT | `/api/yo/password` | Cambio de contraseña del paciente. |
 | PUT | `/api/yo` | Datos editables según rol. |
+| GET | `/docs`, `/redoc`, `/openapi.json` | Documentación interactiva, solo con token de administrador (`Authorization` o `?token=`). |
 
 ### Citas
 
@@ -288,6 +312,11 @@ libera.
 | DELETE | `/api/admin/{tipo}/{id}` | Desactivar personas o borrar catálogos. |
 | GET | `/api/admin/stats` | Resumen: citas, pacientes, especialistas, estados. |
 | GET | `/api/admin/ocupacion` | Ocupación de salas por fecha. |
+| POST | `/api/admin/pagos/vencidos/ejecutar` | Ejecuta manualmente la liberación de pagos vencidos. |
+| POST | `/api/admin/recordatorios/ejecutar` | Envía ahora los recordatorios SMS pendientes (`force=1` por defecto). |
+| GET | `/api/admin/auditoria` | Consulta paginada de `logs_auditoria` con filtros `accion`, `usuario_id`, `q`, `desde`, `hasta`. |
+| GET | `/api/admin/auditoria/acciones` | Acciones registradas y su frecuencia. |
+| GET | `/api/admin/riesgo` | Pacientes inactivos o con inasistencias (`dias`, `ausencias`). |
 | GET/POST/PUT | `/api/admin/{r}` | CRUD genérico de `terapias`, `servicios`, `salas`, `equipos`, `horarios`, `mensajes`. |
 
 ---
@@ -311,10 +340,21 @@ libera.
   `X-MOOVA-SIGNATURE`; sin secreto responde 503 y con firma inválida 401.
 - **Modo demo aislado**: `PAGOS_DEMO=1` solo debe usarse en pruebas. Los pagos
   se guardan con `metodo='demo'` y `estado='pagado'`, nunca como cobro real.
+- **Cabeceras de seguridad**: `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy` y `Permissions-Policy` en todas las respuestas. HSTS solo
+  cuando `APP_ENV=production`.
+- **Documentación protegida**: `/docs`, `/redoc` y `/openapi.json` están
+  desactivados en FastAPI y se reexponen con un endpoint propio que exige token
+  de administrador. También se pueden apagar con `DOCS_ENABLED=0`.
+- **Límite de login**: 5 fallos por IP y por correo en 10 minutos; el sexto
+  responde `429` y bloquea 15 minutos. El contador vive en memoria del proceso.
+- **Auditoría**: `logs_auditoria` registra login/fallo/bloqueo, citas, pagos,
+  cambios de precio, evaluaciones, notificaciones SMS y avisos al terapeuta.
 
-Limitación actual: no hay límite de intentos de login, ni `Content-Security-
-Policy` ni cabeceras de seguridad globales. Si se publica en Internet, deben
-añadirse delante de la app (proxy/gateway) o implementarse en una fase posterior.
+Limitación actual: el rate limit es por proceso (no compartido entre varias
+instancias) y no se incluye `Content-Security-Policy`. Si se despliega en
+varias réplicas, mueve el contador a Redis o a la base de datos y añade CSP en
+el proxy.
 
 ---
 
@@ -357,9 +397,61 @@ como HMAC-SHA256 del cuerpo con `PAYMENTS_WEBHOOK_SECRET` y se envía en
 
 ---
 
+## Jobs, SMS y riesgo de fuga
+
+### Pagos vencidos
+
+Un pago real creado con `/api/pagos/iniciar` queda `pendiente`. El job
+`liberar_pagos_vencidos()` lo pasa a `vencido` cuando supera
+`PAGO_VENCIMIENTO_HORAS` (24 por defecto) y libera la cita si sigue
+`pendiente`; con `PAGO_VENCIDO_CANCELA_CONFIRMADAS=1` también libera las
+`confirmada`. Corre cada `PAGOS_VENCIDOS_INTERVALO_MIN` minutos y se puede
+forzar desde **Auditoría** o con `POST /api/admin/pagos/vencidos/ejecutar`.
+Se desactiva con `PAGOS_VENCIDOS_ENABLED=0`.
+
+Si el proveedor confirma un pago ya vencido, la cita se reactiva solo cuando
+el horario sigue libre; si ya fue ocupado, el pago queda `pagado` y la
+incidencia se registra como `pago_tardio_sin_cupo` en `logs_auditoria`.
+
+### Recordatorios SMS
+
+`enviar_recordatorios()` busca citas `pendiente`/`confirmada` de mañana y envía
+un SMS de TextBee una sola vez por cita. Deja constancia en
+`citas.recordatorio_enviado`, `citas.recordatorio_enviado_en`,
+`citas.recordatorio_error`, en `notificaciones` y en `logs_auditoria`.
+
+- Requiere `TEXTBEE_API_KEY` y `TEXTBEE_DEVICE_ID`; sin ellos el scheduler no
+  arranca aunque `RECORDATORIOS_ENABLED=1`.
+- `RECORDATORIO_HORA` (18:00 por defecto) define desde qué hora se envía.
+- `SMS_DRY_RUN=1` simula el envío y sirve para pruebas.
+- Disparo manual: `POST /api/admin/recordatorios/ejecutar` o el botón de la
+  pestaña **Auditoría**.
+
+### Aviso al terapeuta
+
+Al reprogramar o cancelar una cita se envía un SMS al `usuarios.telefono` del
+especialista. El campo se edita en **Especialistas → Editar → Teléfono (SMS)**.
+El resultado se guarda como `sms_terapeuta_enviado`, `sms_terapeuta_fallido` o
+`sms_terapeuta_omitido` en `logs_auditoria`. Se apaga con
+`SMS_TERAPEUTA_ENABLED=0`.
+
+### Riesgo de fuga
+
+`GET /api/admin/riesgo` y la pestaña **Riesgo de fuga** listan pacientes
+activos con:
+
+- última asistencia hace más de `RIESGO_DIAS_UMBRAL` días (30), o
+- `RIESGO_AUSENCIAS_UMBRAL` o más citas `ausente` (2), o
+- citas registradas pero ninguna asistencia.
+
+Devuelve `riesgo` (`alto`/`medio`), días sin asistir, inasistencias, próxima
+cita y motivos. Los umbrales se pueden ajustar por query (`?dias=45&ausencias=3`).
+
+---
+
 ## Base de datos
 
-La base web usa 14 tablas:
+La base web usa 16 tablas:
 
 | Dominio | Tablas |
 |---|---|
@@ -367,18 +459,34 @@ La base web usa 14 tablas:
 | Catálogo | `terapias`, `servicios`, `especialistas`, `salas`, `equipos`, `horarios` |
 | Personas | `pacientes` |
 | Operación | `citas`, `tratamientos`, `evaluaciones`, `mensajes`, `pagos` |
+| Control | `logs_auditoria`, `notificaciones` |
 
-Además, después de importar `moova_integrado.sql`, conviven 18 tablas del
-modelo anterior (incluidas `roles`, `configuracion`, `especialidades`,
-`terapeutas`, `horarios_medico`, `historial_citas`, `notas_clinicas`,
-`notificaciones`, `pagos_legacy`, `paquetes_sesiones`, `opiniones`,
-`otp_verificaciones`, `logs_auditoria`). Están vinculadas mediante columnas
-puente, triggers y vistas `v_int_*`, pero la web nueva escribe en las 14
-tablas del modelo actual.
+Además, después de importar `moova_integrado.sql`, conviven 16 tablas del
+modelo anterior que la web nueva no usa (`roles`, `configuracion`,
+`especialidades`, `terapeutas`, `horarios_medico`, `excepciones_horario`,
+`historial_citas`, `notas_clinicas`, `evaluaciones_iniciales`, `pagos_legacy`,
+`paquetes_sesiones`, `paquete_sesiones_uso`, `rehabilitaciones`,
+`consentimientos`, `opiniones`, `otp_verificaciones`). Ese script comparte
+`notificaciones` y `logs_auditoria` con el modelo actual y conserva los pagos
+previos en `pagos_legacy`. Todo queda vinculado mediante columnas puente,
+triggers y vistas `v_int_*`, pero la web nueva escribe en las 16 tablas del
+modelo actual.
 
-`migrar_pagos()` es no destructivo: si existe una tabla `pagos` antigua con
-otras columnas, la renombra a `pagos_legacy` (o `pagos_legacy_<timestamp>`) y
-crea la nueva; también agrega `terapias.precio` si falta.
+`migrar_pagos()` es no destructivo y se ejecuta al arrancar tanto en MariaDB
+como en SQLite:
+
+- Agrega `terapias.precio` si falta.
+- Si existe una tabla `pagos` antigua con otras columnas, la renombra a
+  `pagos_legacy` (o `pagos_legacy_<timestamp>`) y crea la nueva.
+- Amplía `pagos.estado` con `vencido`, agrega `pagos.vencido_en` y su índice.
+- Agrega a `citas` las columnas `recordatorio_enviado`,
+  `recordatorio_enviado_en`, `recordatorio_error` y su índice.
+- Completa `logs_auditoria` y `notificaciones` si vienen de una instalación
+  antigua.
+
+Nunca uses `moova_mysql.sql` sobre la base real: ese archivo hace `DROP TABLE`.
+Para una base con datos, la app aplica las migraciones anteriores sola; si
+vienes del modelo anterior, importa primero `moova_integrado.sql`.
 
 ---
 
@@ -391,9 +499,11 @@ python -m py_compile main.py payments.py
 python test_api.py
 ```
 
-> `test_api.py` usa `fastapi.testclient.TestClient` contra `main.app`. Si
-> `DB_HOST` apunta a la base real, el test inserta y cancela datos. Ejecútalo
-> con `DB_HOST` sin definir (SQLite local) o contra una base desechable.
+> `test_api.py` crea una base SQLite temporal en `%TEMP%`, elimina `DB_HOST`
+> del entorno, desactiva el scheduler, usa `SMS_DRY_RUN=1`, simula ApisPeru y
+> define contraseñas de prueba. **Nunca toca la MariaDB real.** Cubre las seis
+> fases: seguridad, pagos vencidos, auditoría, recordatorios, aviso al
+> terapeuta y riesgo de fuga.
 
 Si quieres comprobar solo que el servidor responde:
 
@@ -403,7 +513,7 @@ curl http://localhost:8000/api/publico
 ```
 
 No hay suite `pytest` ni CI en este repositorio. La sintaxis de los archivos
-JavaScript se puede revisar con un parser de ES2017 (por ejemplo `esprima`) si
+JavaScript se puede revisar con un parser de ES2020 (por ejemplo `esprima`) si
 está disponible en el entorno.
 
 ---
@@ -422,9 +532,16 @@ Antes de publicar:
 1. Configura las variables de entorno en el panel de la plataforma,
    **nunca en el repositorio**.
 2. Importa `moova_integrado.sql` en la base existente si vienes del esquema
-   anterior.
-3. Cambia las contraseñas de desarrollo y desactiva `PAGOS_DEMO`.
+   anterior. Las columnas nuevas de las fases 2–6 se agregan solas al arrancar.
+3. Define `ADMIN_PASSWORD`, `SEED_DOCTOR_PASSWORD` y `SEED_PACIENTE_PASSWORD`
+   para el seed, o copia la contraseña temporal de la consola. Desactiva
+   `PAGOS_DEMO`.
 4. Configura los webhooks de Yape/Plin con `PAYMENTS_WEBHOOK_SECRET`.
+5. Si usarás SMS, define `TEXTBEE_API_KEY`, `TEXTBEE_DEVICE_ID`,
+   `RECORDATORIOS_ENABLED=1` y `SMS_TERAPEUTA_ENABLED=1`.
+6. En producción define `APP_ENV=production`, `TRUST_PROXY` según tu proxy y
+   revisa `PAGOS_VENCIDOS_ENABLED`, `PAGO_VENCIMIENTO_HORAS` y los umbrales de
+   riesgo.
 
 La plataforma no crea la base: esta debe existir y ser accesible desde el
 servicio.
@@ -437,6 +554,7 @@ servicio.
 .
 ├── main.py                 # FastAPI: modelos, endpoints, auth, seed y montaje
 ├── payments.py             # clientes Yape/Plin/Niubiz + modo demo
+├── sms.py                  # cliente TextBee y normalización de teléfonos
 ├── requirements.txt        # dependencias
 ├── Procfile                # arranque en producción
 ├── .env.example            # todas las variables, sin valores reales
@@ -479,8 +597,10 @@ servicio.
 
 ## Notas conocidas
 
-- No hay módulos de notificaciones por SMS/WhatsApp ni OTP: el acceso es con
-  correo y contraseña; el alta pública valida DNI con ApisPeru.
+- Los SMS dependen de TextBee y de un teléfono válido (`9XXXXXXXX` o `+51`).
+  Si faltan credenciales, no se envía nada y el motivo queda auditado.
+- El límite de login y el estado del scheduler viven en memoria del proceso;
+  con varias réplicas cada una lleva su propio contador.
 - No hay venta de paquetes de sesiones narrada en la UI, aunque la base
   anterior tiene tablas preparadas para ello.
 - No hay reembolsos automáticos: cancelar una cita cancela el pago pendiente,
@@ -488,8 +608,6 @@ servicio.
 - Solo están integrados Yape, Plin y Niubiz; no hay transferencia bancaria.
 - Los testimonios se retiraron de la landing a petición del negocio; la tabla
   `opiniones` se conserva vacía en la base integrada.
-- La auditoría (`logs_auditoria`) y el reporte de riesgo de abandono no están
-  implementados en este backend; las tablas quedan como base para fases
-  futuras.
 - El modo demo es deliberadamente falso: está marcado como `metodo='demo'` y
   debe estar apagado en producción.
+- No hay suite `pytest` ni CI; la verificación es `python test_api.py`.
