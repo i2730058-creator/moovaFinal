@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+moova.db
+moova.db-journal
+__pycache__/
+*.pyc
+.venv/
+backup_moovaclinic_db*.sql
