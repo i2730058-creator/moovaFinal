@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Depends, Header, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from payments import (NiubizClient, YapeClient, PlinClient,
@@ -1666,5 +1667,9 @@ def detener_scheduler():
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Imágenes de la clínica (banner del INICIO, etc.) se sirven desde /imagenes/.
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return FileResponse(os.path.join(BASE_DIR, "static", "favicon.ico"))
+
 app.mount("/imagenes", StaticFiles(directory=os.path.join(BASE_DIR, "imagenes")), name="imagenes")
 app.mount("/", StaticFiles(directory=os.path.join(BASE_DIR, "static"), html=True), name="web")
