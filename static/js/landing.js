@@ -60,7 +60,7 @@ function landing(){const P=S.pub,T=P.terapias||[],E=P.especialistas||[],SV=P.ser
       <div>
         <p class="lead"><b>${esc(DIR_CLINICA)}</b></p>
         <div class="mapa"><iframe title="Ubicación de MOOVA Clinic en Google Maps"
-          src="https://www.google.com/maps?q=${MAP_Q}&output=embed"
+          src="https://maps.google.com/maps?q=${MAP_Q}&hl=es&z=17&ie=UTF8&iwloc=B&output=embed"
           loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe></div>
         <div class="chips"><a class="lk" href="https://www.google.com/maps/search/?api=1&query=${MAP_Q}" target="_blank" rel="noopener">Cómo llegar en Google Maps ↗</a></div>
       </div>
