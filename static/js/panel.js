@@ -3,13 +3,37 @@
    archivo <rol>.js que define qué pestañas ve cada usuario. */
 let PANEL = null;
 
+function subirFoto(){
+  const inp=document.createElement('input'); inp.type='file'; inp.accept='image/png,image/jpeg,image/webp,image/gif';
+  inp.onchange=async()=>{
+    const f=inp.files[0]; if(!f) return;
+    if(f.size>5*1024*1024){toast('La imagen no debe superar 5 MB',1);return}
+    const fd=new FormData(); fd.append('file',f);
+    try{
+      const r=await fetch('/api/yo/foto',{method:'PUT',headers:{'Authorization':'Bearer '+(S.token||'')},body:fd});
+      const ct=r.headers.get('content-type')||''; const d=ct.includes('json')?await r.json():{detail:await r.text()};
+      if(!r.ok) throw new Error(d.detail||d.error||'No se pudo subir la foto');
+      S.user.foto=d.foto; toast('Foto de perfil actualizada'); panelHead(PANEL.rol, PANEL.tab);
+      const pv=document.getElementById('pfotoPrev'); if(pv) pv.innerHTML=fotoHTML(S.user,64);
+    }catch(e){toast(e.message,1)}
+  };
+  inp.click();
+}
+function fotoHTML(u,size){
+  size=size||36; const ini=esc((u?.nombre||'?').trim().split(/\s+/).slice(0,2).map(x=>x[0]||'').join('').toUpperCase());
+  if(u?.foto) return `<img class="pavatar" src="${esc(u.foto)}" alt="Foto de perfil" style="width:${size}px;height:${size}px">`;
+  return `<span class="pavatar pini" style="width:${size}px;height:${size}px;font-size:${Math.max(11,Math.round(size*.38))}px">${ini}</span>`;
+}
 function panelHead(rol, active){
   const n=$("#nav");if(!n)return;
   const tabs=(PANEL&&PANEL.tabs)||[];
   active=active||PANEL?.tab||tabs[0]?.[0];
   const links=tabs.map(t=>`<a href="?tab=${t[0]}" class="${t[0]===active?"on":""}">${t[1]}</a>`).join("");
-  n.innerHTML=logo()+`<nav class="pnav">${links}</nav><div class="sp"><span class="puser">${esc(S.user?.nombre||"")}</span><button class="btn" id="out">Salir</button></div>`;
+  const rolLbl={admin:'Admin',especialista:'Doctor',paciente:'Paciente'}[rol]||rol;
+  const u=S.user||{};
+  n.innerHTML=logo()+`<nav class="pnav">${links}</nav><div class="sp"><button class="pperfil" id="pperfil" type="button" title="Cambiar foto de perfil">${fotoHTML(u,38)}<span class="pinfo"><b>${esc(u.nombre||'')}</b><small>${rolLbl}</small></span></button><button class="btn" id="out">Salir</button></div>`;
   $("#out",n).onclick=async()=>{try{await api("/logout","POST")}catch{}S.token=null;S.user=null;localStorage.removeItem("t");location.href="/index.html"};
+  $("#pperfil",n).onclick=subirFoto;
 }
 
 async function iniciarPanel(rol,tabs){
@@ -140,16 +164,17 @@ async function ocup(el){const f=el.dataset.f||hoy(),o=await api("/admin/ocupacio
 async function vRes(el){const s=await api("/admin/stats"),mx=a=>Math.max(1,...a.map(x=>x.n)),bars=a=>a.map(x=>`<div class="row"><span>${esc(x.k)}</span><div class="bar"><i style="width:${x.n/mx(a)*100}%"></i></div><b>${x.n}</b></div>`).join("")||`<p class="empty">Sin datos.</p>`;
   el.innerHTML=head("Resumen")+`<div class="stats">${[["Citas hoy",s.hoy],["Pendientes por confirmar",s.pendientes],["Pacientes activos",s.pacientes],["Especialistas",s.especialistas],["Equipos fuera de operación",s.mantenimiento]].map(x=>`<div class="card"><b>${x[1]}</b>${x[0]}</div>`).join("")}</div>${head("Citas por estado")}<div class="card">${bars(s.por_estado)}</div>${head("Citas por servicio")}<div class="card">${bars(s.por_terapia)}</div>`}
 async function vPerfil(el){const u=S.user,pa=u.rol==="paciente";
+  const fotoBlock=`<div class="card" style="max-width:520px;display:flex;align-items:center;gap:16px;margin-bottom:14px"><div id="pfotoPrev" style="cursor:pointer" title="Cambiar foto de perfil">${fotoHTML(u,72)}</div><div><b>${esc(u.nombre||'')}</b><div class="hint" style="margin:4px 0 8px">${{admin:'Admin',especialista:'Doctor',paciente:'Paciente'}[u.rol]||u.rol}</div><button type="button" class="btn o" id="btnFoto">Cambiar foto</button></div></div>`;
   if(pa){
-    // El paciente no puede cambiar nombre, DNI, teléfono ni correo. Solo dirección y contraseña.
     const dato=(l,v)=>`<label>${l}<input value="${esc(v??"")}" disabled></label>`;
-    el.innerHTML=head("Mis datos")+`<div class="card grid" style="max-width:520px">
+    el.innerHTML=head("Mis datos")+fotoBlock+`<div class="card grid" style="max-width:520px">
       ${dato("Nombre",u.nombre)}${dato("Correo",u.email)}${dato("Teléfono",u.telefono)}${dato("DNI",u.dni)}
       </div><p class="hint">Si necesitas corregir los datos anteriores, solicítalo en recepción.</p>
       ${head("Dirección y contraseña")}<form class="card grid" style="max-width:520px">
       <label>Dirección<input name="direccion" value="${esc(u.direccion??"")}" maxlength="150" placeholder="Av. Jr. / número / distrito"></label>
       <label>Nueva contraseña (opcional)<input type="password" name="password" minlength="8" autocomplete="new-password"></label>
       <p class="err"></p><button class="btn">Guardar cambios</button></form>`;
+    $("#btnFoto",el).onclick=subirFoto; $("#pfotoPrev",el).onclick=subirFoto;
     $("form",el).onsubmit=async e=>{e.preventDefault();
       const f=e.target,dir=f.direccion.value.trim(),pwd=f.password.value;
       try{
@@ -159,6 +184,7 @@ async function vPerfil(el){const u=S.user,pa=u.rol==="paciente";
       }catch(x){$(".err",el).textContent=x.message}}
     return
   }
-  el.innerHTML=head("Mis datos")+`<form class="card grid" style="max-width:520px"><label>Nombre<input name="nombre" value="${esc(u.nombre)}" required minlength="3"></label><label>Correo<input value="${esc(u.email)}" disabled></label><label>Teléfono<input name="telefono" value="${esc(u.telefono)}" pattern="[0-9+ ]{6,15}"></label><label>Nueva contraseña (opcional)<input type="password" name="password" minlength="8" autocomplete="new-password"></label><p class="err"></p><button class="btn">Guardar cambios</button></form>`;
+  el.innerHTML=head("Mis datos")+fotoBlock+`<form class="card grid" style="max-width:520px"><label>Nombre<input name="nombre" value="${esc(u.nombre)}" required minlength="3"></label><label>Correo<input value="${esc(u.email)}" disabled></label><label>Teléfono<input name="telefono" value="${esc(u.telefono)}" pattern="[0-9+ ]{6,15}"></label><label>Nueva contraseña (opcional)<input type="password" name="password" minlength="8" autocomplete="new-password"></label><p class="err"></p><button class="btn">Guardar cambios</button></form>`;
+  $("#btnFoto",el).onclick=subirFoto; $("#pfotoPrev",el).onclick=subirFoto;
   $("form",el).onsubmit=async e=>{e.preventDefault();const o=Object.fromEntries(new FormData(e.target));Object.keys(o).forEach(k=>{if(o[k]==="")o[k]=null});
-    try{await api("/yo","PUT",o);await cargar();toast("Datos actualizados");panelHead(PANEL.rol, PANEL.tab)}catch(x){$(".err",el).textContent=x.message}}}
+    try{await api("/yo","PUT",o);await cargar();toast("Datos actualizados");panelHead(PANEL.rol, PANEL.tab);const pv=document.getElementById('pfotoPrev'); if(pv) pv.innerHTML=fotoHTML(S.user,72);}catch(x){$(".err",el).textContent=x.message}}}

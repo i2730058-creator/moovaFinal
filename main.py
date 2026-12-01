@@ -2,7 +2,7 @@
 import os, re, json, hmac, secrets, hashlib, threading, time, logging, urllib.parse, urllib.request, datetime as dt
 from contextlib import contextmanager, asynccontextmanager
 from typing import Optional
-from fastapi import FastAPI, HTTPException, Depends, Header, Query, Request
+from fastapi import FastAPI, HTTPException, Depends, Header, Query, Request, UploadFile, File
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 from fastapi.responses import JSONResponse
 from fastapi.responses import FileResponse
@@ -76,7 +76,7 @@ _scheduler_started = False
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usuarios(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, email TEXT UNIQUE NOT NULL, pw TEXT NOT NULL,
-  rol TEXT NOT NULL CHECK(rol IN('admin','especialista','paciente')), telefono TEXT, activo INTEGER DEFAULT 1);
+  rol TEXT NOT NULL CHECK(rol IN('admin','especialista','paciente')), telefono TEXT, foto TEXT, activo INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS sesiones(token TEXT PRIMARY KEY, usuario_id INTEGER NOT NULL REFERENCES usuarios(id), creado TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS terapias(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, descripcion TEXT, precio REAL NOT NULL DEFAULT 60, activo INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS servicios(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, duracion_min INTEGER, activo INTEGER DEFAULT 1);
@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS `usuarios` (
   `rol` ENUM('admin','especialista','paciente') NOT NULL,
   `telefono` VARCHAR(20) DEFAULT NULL,
   `activo` TINYINT(1) NOT NULL DEFAULT 1,
+  `foto` VARCHAR(255) DEFAULT NULL,
   PRIMARY KEY (`id`), UNIQUE KEY `uq_usuarios_email` (`email`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS `sesiones` (
@@ -666,7 +667,7 @@ def logout(authorization: str = Header(None)):
 
 @app.get("/api/yo")
 def yo(u=Depends(user)):
-    d = {k: u[k] for k in ("id", "nombre", "email", "rol", "telefono")}
+    d = {k: u[k] for k in ("id", "nombre", "email", "rol", "telefono", "foto")}
     if u["rol"] == "paciente": d.update(one("SELECT id paciente_id,dni,nacimiento,direccion FROM pacientes WHERE usuario_id=?", (u["id"],)))
     if u["rol"] == "especialista": d.update(one("SELECT id especialista_id,terapia_id,cmp FROM especialistas WHERE usuario_id=?", (u["id"],)))
     return d
@@ -698,6 +699,35 @@ def yo_up(b: Yo, u=Depends(user)):
     run("UPDATE usuarios SET nombre=?,telefono=? WHERE id=?", (b.nombre, b.telefono, u["id"]))
     if b.password: pw_ok(b.password); run("UPDATE usuarios SET pw=? WHERE id=?", (hp(b.password), u["id"]))
     return {"ok": True}
+
+@app.put("/api/yo/foto")
+async def yo_foto(file: UploadFile = File(...), u=Depends(user)):
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(422, "Sube una imagen válida (JPG, PNG o WebP)")
+    data = await file.read()
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(422, "La imagen no debe superar 5 MB")
+    ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(file.content_type)
+    if not ext:
+        ext = os.path.splitext(file.filename or "")[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+            ext = ".jpg"
+    base = os.path.dirname(os.path.abspath(__file__))
+    d = os.path.join(base, "imagenes", "perfiles")
+    os.makedirs(d, exist_ok=True)
+    old = one("SELECT foto FROM usuarios WHERE id=?", (u["id"],))
+    if old and old.get("foto"):
+        try:
+            op = os.path.join(base, old["foto"].lstrip("/").replace("/", os.sep))
+            if os.path.isfile(op): os.remove(op)
+        except Exception:
+            pass
+    name = f"u_{u['id']}_{secrets.token_hex(8)}{ext}"
+    with open(os.path.join(d, name), "wb") as fh:
+        fh.write(data)
+    rel = f"/imagenes/perfiles/{name}"
+    run("UPDATE usuarios SET foto=? WHERE id=?", (rel, u["id"]))
+    return {"ok": True, "foto": rel}
 
 @app.get("/api/slots")
 def slots(especialista_id: int, fecha: str, ignorar: Optional[int] = None):
@@ -1516,6 +1546,9 @@ def migrar_pagos():
         if not one("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
                    "AND TABLE_NAME='terapias' AND COLUMN_NAME='precio'"):
             run("ALTER TABLE terapias ADD COLUMN precio DECIMAL(10,2) NOT NULL DEFAULT 60.00")
+        ucols = _columnas_mysql("usuarios")
+        if ucols and "foto" not in ucols:
+            run("ALTER TABLE usuarios ADD COLUMN foto VARCHAR(255) DEFAULT NULL")
         cols = _columnas_mysql("pagos")
         if cols and "metodo" not in cols:
             # Tabla `pagos` del esquema anterior (metodo_pago / historial_citas).
@@ -1567,6 +1600,9 @@ def migrar_pagos():
             if not _indice_mysql("notificaciones", "idx_notificaciones_cita"):
                 run("ALTER TABLE notificaciones ADD KEY idx_notificaciones_cita(cita_id)")
     else:
+        ucols = _columnas_sqlite("usuarios")
+        if ucols and "foto" not in ucols:
+            run("ALTER TABLE usuarios ADD COLUMN foto TEXT")
         tcols = _columnas_sqlite("terapias")
         if "precio" not in tcols:
             run("ALTER TABLE terapias ADD COLUMN precio REAL NOT NULL DEFAULT 60")
