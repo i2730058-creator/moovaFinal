@@ -24,6 +24,7 @@ section.s{padding:56px max(16px,5vw)}section.s>h2{font-size:clamp(1.6rem,3vw,2.3
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;margin-bottom:14px}.cards .card{margin:0}
 .alt .card{background:var(--paper)}.card svg{width:38px;height:38px;stroke:var(--brand);fill:none;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;margin-bottom:10px}
 .card p{margin:.3em 0;color:var(--muted)}.ava{width:54px;height:54px;border-radius:50%;background:var(--brand);color:#fff;display:grid;place-items:center;font:700 1.1rem Sora;margin-bottom:10px}
+.ava.foto{width:88px;height:88px;display:block;object-fit:cover;object-position:top;background:#e8eef5;border:3px solid #fff;box-shadow:0 4px 14px rgba(15,41,66,.12)}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:36px}
 .mapa{margin-top:18px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#fff;box-shadow:0 8px 24px rgba(15,41,66,.05)}
 .mapa iframe{display:block;width:100%;height:360px;border:0}
