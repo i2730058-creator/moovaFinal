@@ -60,14 +60,14 @@ function auth(modo,nota=""){
       const v=di.value.replace(/\D/g,"");if(di.value!==v)di.value=v;
       if(v.length!==8||v===ultimo)return;
       ultimo=v;hint.className="hint cargando";hint.textContent="Consultando DNI...";
-      try{const d=await api("/dni/"+v);if(di.value!==v)return;
-        nm.value=d.nombre;hint.className="hint ok";hint.textContent="DNI verificado: "+d.nombre;
-      }catch(x){if(di.value!==v)return;nm.value="";hint.className="hint err";hint.textContent=x.message+" · No se pudo completar el nombre."}
+            try{const d=await api("/dni/"+v);if(di.value!==v)return;
+        nm.value=d.nombre;nm.readOnly=true;hint.className="hint ok";hint.textContent="DNI verificado: "+d.nombre;
+      }catch(x){if(di.value!==v)return;nm.readOnly=false;nm.placeholder="Escribe tu nombre completo";hint.className="hint err";hint.textContent=x.message}
     };
     di.oninput=()=>{
       di.value=di.value.replace(/\D/g,"").slice(0,8);
       if(di.value.length===8)buscar();
-      else{ultimo="";nm.value="";hint.className="hint";hint.textContent="Ingresa tu DNI y completaremos tu nombre automáticamente."}
+            else{ultimo="";nm.value="";nm.readOnly=true;nm.placeholder="Se completa con tu DNI";hint.className="hint";hint.textContent="Ingresa tu DNI y completaremos tu nombre automáticamente."}
     };
     di.onblur=buscar;
   }

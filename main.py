@@ -596,7 +596,7 @@ def consultar_dni(dni: str):
     if not re.fullmatch(r"\d{8}", dni):
         raise HTTPException(422, "El DNI debe tener 8 dígitos")
     if not APISPERU_TOKEN:
-        raise HTTPException(503, "La consulta de DNI no está configurada en el servidor")
+        raise HTTPException(503, "Autocompletado de DNI no disponible. Ingresa tu nombre manualmente.")
     with _dni_lock:
         if dni in _dni_cache: return _dni_cache[dni]
     url = "https://dniruc.apisperu.com/api/v1/dni/%s?token=%s" % (dni, urllib.parse.quote(APISPERU_TOKEN, safe=""))
@@ -627,10 +627,15 @@ def crear_persona(p: Persona, rol):
 
 @app.post("/api/registro")
 def registro(p: Persona):
-    # El nombre SIEMPRE viene de ApisPeru: no se acepta el que envíe el navegador.
     if not p.dni: raise HTTPException(422, "El DNI es obligatorio")
-    d = consultar_dni(p.dni)
-    p.nombre, p.dni = d["nombre"], d["dni"]
+    if APISPERU_TOKEN:
+        # El nombre SIEMPRE viene de ApisPeru cuando el servicio está configurado.
+        d = consultar_dni(p.dni)
+        p.nombre, p.dni = d["nombre"], d["dni"]
+    else:
+        if not p.nombre or len(p.nombre.strip()) < 3:
+            raise HTTPException(422, "Ingresa tu nombre completo")
+        p.nombre = p.nombre.strip()
     p.activo = 1
     return crear_persona(p, "paciente")
 
