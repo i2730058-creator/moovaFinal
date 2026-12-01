@@ -24,11 +24,11 @@ function landing(){const P=S.pub,T=P.terapias||[],E=P.especialistas||[],SV=P.ser
     <div class="kicker">Quiénes te atienden</div><h2>Profesionales que te acompañan</h2>
     <p class="lead">Especialistas colegiados con experiencia en rehabilitación física, neurológica y deportiva.</p>
     <div class="grid3">${E.map((e,i)=>{const F=[
-      {foto:"/imagenes/especialistas/Becky%20Ventosilla.png",nombre:"Lic. Becky Ventosilla"},
-      {foto:"/imagenes/especialistas/lic.Bryan%20Navarro.png",nombre:"Lic. Bryan Navarro"},
-      {foto:"/imagenes/especialistas/lic.Myriam%20Trigoso.png",nombre:"Lic. Myriam Trigoso"},
-      {foto:"/imagenes/especialistas/m%C3%A9dic.png",nombre:e.nombre}
-    ];const f=F[i];const nombre=f?f.nombre:e.nombre;const ava=f?`<img class="ava foto" src="${f.foto}" alt="${esc(nombre)}">`:`<div class="ava">${esc(nombre.split(" ").slice(-2).map(x=>x[0]).join(""))}</div>`;return `<div class="card">${ava}<h4>${esc(nombre)}</h4><b>${esc(e.terapia)}</b><p>${esc(e.bio||"")}</p><p><small>${esc(e.cmp||"")}</small></p></div>`;}).join("")}</div>
+      "/imagenes/especialistas/Becky%20Ventosilla.png",
+      "/imagenes/especialistas/lic.Bryan%20Navarro.png",
+      "/imagenes/especialistas/lic.Myriam%20Trigoso.png",
+      "/imagenes/especialistas/m%C3%A9dic.png"
+    ];const foto=F[i];const ava=foto?`<img class="ava foto" src="${foto}" alt="${esc(e.nombre)}">`:`<div class="ava">${esc(e.nombre.split(" ").slice(-2).map(x=>x[0]).join(""))}</div>`;return `<div class="card">${ava}<h4>${esc(e.nombre)}</h4><b>${esc(e.terapia)}</b><p>${esc(e.bio||"")}</p><p><small>${esc(e.cmp||"")}</small></p></div>`;}).join("")}</div>
   </section>
 
   <section class="sec" id="instalaciones"><div class="two">

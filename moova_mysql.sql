@@ -347,9 +347,9 @@ INSERT INTO `servicios` (`id`,`nombre`,`duracion_min`,`activo`) VALUES
 
 INSERT INTO `usuarios` (`id`,`nombre`,`email`,`pw`,`rol`,`telefono`,`activo`) VALUES
   (1,'Administración MOOVA','admin@moova.pe','!','admin',NULL,1),
-  (2,'Dra. Lucía Quispe','dra.quispe@moova.pe','!','especialista',NULL,1),
-  (3,'Lic. Marco Huamán','marco.huaman@moova.pe','!','especialista',NULL,1),
-  (4,'Lic. Andrea Rojas','andrea.rojas@moova.pe','!','especialista',NULL,1),
+  (2,'Lic. Becky Ventosilla','dra.quispe@moova.pe','!','especialista',NULL,1),
+  (3,'Lic. Bryan Navarro','marco.huaman@moova.pe','!','especialista',NULL,1),
+  (4,'Lic. Myriam Trigoso','andrea.rojas@moova.pe','!','especialista',NULL,1),
   (5,'Lic. Diego Salas','diego.salas@moova.pe','!','especialista',NULL,1),
   (6,'Carlos Mendoza','paciente@moova.pe','!','paciente','964000111',1),
   (7,'Rosa Paucar','rosa.paucar@moova.pe','!','paciente','964000111',1);

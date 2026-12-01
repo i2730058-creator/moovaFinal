@@ -1453,9 +1453,9 @@ def seed():
     paciente_pw = _seed_password("SEED_PACIENTE_PASSWORD", "paciente@moova.pe")
     run("INSERT INTO usuarios(nombre,email,pw,rol) VALUES(?,?,?,?)", ("Administración MOOVA", "admin@moova.pe", hp(admin_pw), "admin"))
     dpw = hp(doctor_pw)
-    for n, em, t, cmp, bio in [("Dra. Lucía Quispe", "dra.quispe@moova.pe", 1, "CTMP 10234", "Especialista en lesiones de rodilla y columna. 9 años de experiencia."),
-                               ("Lic. Marco Huamán", "marco.huaman@moova.pe", 2, "CTMP 11877", "Neurorehabilitación del adulto, marcha y equilibrio."),
-                               ("Lic. Andrea Rojas", "andrea.rojas@moova.pe", 3, "CTMP 12456", "Readaptación deportiva y prevención de recaídas."),
+    for n, em, t, cmp, bio in [("Lic. Becky Ventosilla", "dra.quispe@moova.pe", 1, "CTMP 10234", "Especialista en lesiones de rodilla y columna. 9 años de experiencia."),
+                               ("Lic. Bryan Navarro", "marco.huaman@moova.pe", 2, "CTMP 11877", "Neurorehabilitación del adulto, marcha y equilibrio."),
+                               ("Lic. Myriam Trigoso", "andrea.rojas@moova.pe", 3, "CTMP 12456", "Readaptación deportiva y prevención de recaídas."),
                                ("Lic. Diego Salas", "diego.salas@moova.pe", 2, "CTMP 13092", "Estimulación motriz y terapia lúdica infantil.")]:
         uid = run("INSERT INTO usuarios(nombre,email,pw,rol) VALUES(?,?,?,?)", (n, em, dpw, "especialista"))
         eid = run("INSERT INTO especialistas(usuario_id,terapia_id,cmp,bio) VALUES(?,?,?,?)", (uid, t, cmp, bio))
