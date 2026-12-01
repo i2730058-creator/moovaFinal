@@ -3,10 +3,12 @@
    archivo <rol>.js que define qué pestañas ve cada usuario. */
 let PANEL = null;
 
-function panelHead(rol){
+function panelHead(rol, active){
   const n=$("#nav");if(!n)return;
-  const nombre={admin:"Administración",especialista:"Panel del especialista",paciente:"Mi panel"}[rol];
-  n.innerHTML=logo()+`<nav><a href="/index.html">Inicio</a><a href="?tab=${PANEL.tabs[0][0]}">${nombre}</a></nav><div class="sp"><span style="align-self:center;color:rgba(255,255,255,.85)">${esc(S.user?.nombre||"")}</span><button class="btn" id="out">Salir</button></div>`;
+  const tabs=(PANEL&&PANEL.tabs)||[];
+  active=active||PANEL?.tab||tabs[0]?.[0];
+  const links=tabs.map(t=>`<a href="?tab=${t[0]}" class="${t[0]===active?"on":""}">${t[1]}</a>`).join("");
+  n.innerHTML=logo()+`<nav class="pnav">${links}</nav><div class="sp"><span class="puser">${esc(S.user?.nombre||"")}</span><button class="btn" id="out">Salir</button></div>`;
   $("#out",n).onclick=async()=>{try{await api("/logout","POST")}catch{}S.token=null;S.user=null;localStorage.removeItem("t");location.href="/index.html"};
 }
 
@@ -23,8 +25,9 @@ async function iniciarPanel(rol,tabs){
 async function renderPanel(tab){
   if(!PANEL)return;
   const tabs=PANEL.tabs;tab=tabs.find(t=>t[0]===tab)||tabs[0];
-  panelHead(PANEL.rol);
-  $("#app").innerHTML=`<div class="shell"><aside><div class="who"><b>${esc(S.user.nombre)}</b>${esc(PANEL.rol)}</div>${tabs.map(t=>`<a href="?tab=${t[0]}" class="${t[0]===tab[0]?"on":""}">${t[1]}</a>`).join("")}</aside><div id="v"><p class="empty">Cargando…</p></div></div>`;
+    PANEL.tab=tab[0];
+  panelHead(PANEL.rol, tab[0]);
+  $("#app").innerHTML=`<div id="v"><p class="empty">Cargando…</p></div>`;
   try{await tab[2]($("#v"))}catch(e){$("#v").innerHTML=`<p class="err">${esc(e.message)}</p>`}
 }
 async function recargar(){const tab=new URLSearchParams(location.search).get("tab")||PANEL.tabs[0][0];await renderPanel(tab)}
@@ -158,4 +161,4 @@ async function vPerfil(el){const u=S.user,pa=u.rol==="paciente";
   }
   el.innerHTML=head("Mis datos")+`<form class="card grid" style="max-width:520px"><label>Nombre<input name="nombre" value="${esc(u.nombre)}" required minlength="3"></label><label>Correo<input value="${esc(u.email)}" disabled></label><label>Teléfono<input name="telefono" value="${esc(u.telefono)}" pattern="[0-9+ ]{6,15}"></label><label>Nueva contraseña (opcional)<input type="password" name="password" minlength="8" autocomplete="new-password"></label><p class="err"></p><button class="btn">Guardar cambios</button></form>`;
   $("form",el).onsubmit=async e=>{e.preventDefault();const o=Object.fromEntries(new FormData(e.target));Object.keys(o).forEach(k=>{if(o[k]==="")o[k]=null});
-    try{await api("/yo","PUT",o);await cargar();toast("Datos actualizados");panelHead(PANEL.rol)}catch(x){$(".err",el).textContent=x.message}}}
+    try{await api("/yo","PUT",o);await cargar();toast("Datos actualizados");panelHead(PANEL.rol, PANEL.tab)}catch(x){$(".err",el).textContent=x.message}}}
