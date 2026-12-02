@@ -59,9 +59,12 @@ function landing(){const P=S.pub,T=P.terapias||[],E=P.especialistas||[],SV=P.ser
     <div class="ubi-grid">
       <div>
         <p class="lead"><b>${esc(DIR_CLINICA)}</b></p>
-        <div class="mapa"><iframe title="Ubicación de MOOVA Clinic en Google Maps"
-          src="https://maps.google.com/maps?q=${MAP_Q}&hl=es&z=17&ie=UTF8&iwloc=B&output=embed"
-          loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe></div>
+        <div class="mapa">
+          <iframe title="Ubicación de MOOVA Clinic en Google Maps"
+            src="https://www.google.com/maps?q=${MAP_Q}&z=17&hl=es&output=embed"
+            loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe>
+        </div>
+        <div class="mapa-fallback"><p><b>MOOVA Clinic</b><br>${esc(DIR_CLINICA)}</p><a class="btn o" href="https://www.google.com/maps/search/?api=1&query=${MAP_Q}" target="_blank" rel="noopener">Abrir en Google Maps</a></div>
         <div class="chips"><a class="lk" href="https://www.google.com/maps/search/?api=1&query=${MAP_Q}" target="_blank" rel="noopener">Cómo llegar en Google Maps ↗</a></div>
       </div>
       <div class="hero-art">
