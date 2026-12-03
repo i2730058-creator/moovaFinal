@@ -10,7 +10,7 @@ function landing(){const P=S.pub,T=P.terapias||[],E=P.especialistas||[],SV=P.ser
     <div class="kicker">Centro de rehabilitación · Huancayo</div>
     <h1>Recupera el movimiento,<br>sesión a sesión.</h1>
     <p class="lead">Terapia física con especialistas colegiados, citas en línea sin cruces de horario y tu tratamiento siempre a la mano.</p>
-    <div class="cta"><button class="btn" id="h1">Reservar una cita</button><button class="btn o" id="h2">Registrarme</button></div></div></section>
+    </div></section>
   <div class="strip">${cifras.map(c=>`<div><b>${c[0]}</b><small>${c[1]}</small></div>`).join("")}</div>
 
   <section class="sec" id="servicios">
@@ -90,7 +90,7 @@ function landing(){const P=S.pub,T=P.terapias||[],E=P.especialistas||[],SV=P.ser
     <div><h4>Explora</h4><a href="#/">Inicio</a><br><a href="#/equipo">Profesionales</a><br><a href="#/instalaciones">Instalaciones</a><br><a href="#/beneficios">Beneficios</a><br><a href="#/ubicacion">Ubicación</a><br><a href="#/faq">Preguntas frecuentes</a></div>
     <div><h4>Atención</h4><p>${esc(DIR_CLINICA)}<br>Lunes a viernes<br>8:00 a 19:00</p></div>
   </div><div class="fbot">© ${new Date().getFullYear()} MOOVA Clinic · Huancayo, Perú</div></footer>`;
-  $("#h1").onclick=reservarCTA;$("#h2").onclick=()=>auth("reg");$("#h3").onclick=reservarCTA;
+  $("#h3").onclick=reservarCTA;
   const dg=$("#deg"),t0=performance.now();(function f(t){const k=Math.min(1,(t-t0-200)/2200);dg.textContent=Math.round(70*(1-Math.pow(1-Math.max(0,k),3)))+"°";if(k<1&&$("#deg")===dg)requestAnimationFrame(f)})(t0);
   setTimeout(()=>{if($("#deg")===dg)dg.textContent="70°"},2400);   // valor final aunque rAF esté pausado
   $("#cf").onsubmit=async e=>{e.preventDefault();try{await api("/contacto","POST",Object.fromEntries(new FormData(e.target)));e.target.reset();toast("Mensaje enviado. ¡Gracias!")}catch(x){$(".err",e.target).textContent=x.message}}}
