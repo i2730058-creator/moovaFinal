@@ -8,6 +8,7 @@ const TABS=[
   ["adm","Administradores",vAdmins],
   ["hor","Horarios",vHor],
   ["trat","Tratamientos",vTrat],
+  ["ses","Sesiones clínicas",vSesionesClinicas],
   ["rec","Salas y equipos",vRec],
   ["ter","Terapias y precios",vTer],
   ["msg","Mensajes",vMsg],

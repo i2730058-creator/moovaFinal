@@ -97,14 +97,79 @@ function reservar(c=null){
 }
 
 /* ---------------- Historiales y tratamientos ---------------- */
-function evals(h){return (h.evaluaciones.length?h.evaluaciones.map(v=>`<article class="card"><h4>${fmt(v.fecha,"09:00").split(",")[0]} · ${esc(v.especialista)}</h4><p><b>Evaluación:</b> ${esc(v.evaluacion)}</p>${v.observaciones?`<p><b>Observaciones:</b> ${esc(v.observaciones)}</p>`:""}${v.indicaciones?`<p><b>Indicaciones:</b> ${esc(v.indicaciones)}</p>`:""}<div class="bar"><i style="width:${v.progreso}%"></i></div><small>Progreso ${v.progreso}%</small></article>`).join(""):`<p class="empty">Aún no hay evaluaciones registradas.</p>`)}
-async function vHist(el){const h=await api("/historial");el.innerHTML=head("Historial de atención")+evals(h)}
+function evals(h){return (h.evaluaciones&&h.evaluaciones.length?h.evaluaciones.map(v=>`<article class="card"><h4>${fmt(v.fecha,"09:00").split(",")[0]} · ${esc(v.especialista)}</h4><p><b>Evaluación:</b> ${esc(v.evaluacion)}</p>${v.observaciones?`<p><b>Observaciones:</b> ${esc(v.observaciones)}</p>`:""}${v.indicaciones?`<p><b>Indicaciones:</b> ${esc(v.indicaciones)}</p>`:""}<div class="bar"><i style="width:${v.progreso}%"></i></div><small>Progreso ${v.progreso}%</small></article>`).join(""):`<p class="empty">Aún no hay evaluaciones registradas.</p>`)}
+function sesionesClinicasHTML(h, puedeCrear, pid){
+  const list=(h.sesiones_clinicas||[]);
+  const rows=list.length?list.map(s=>`<article class="card"><h4>${esc(s.fecha||"")} · Sesión ${s.numero_sesion??"—"} · ${esc(s.especialista||"")}</h4>${s.objetivo?`<p><b>Objetivo:</b> ${esc(s.objetivo)}</p>`:""}${s.actividades?`<p><b>Actividades:</b> ${esc(s.actividades)}</p>`:""}${s.evolucion?`<p><b>Evolución:</b> ${esc(s.evolucion)}</p>`:""}${s.observaciones?`<p><b>Observaciones:</b> ${esc(s.observaciones)}</p>`:""}${s.recomendaciones?`<p><b>Recomendaciones:</b> ${esc(s.recomendaciones)}</p>`:""}</article>`).join(""):`<p class="empty">Aún no hay sesiones clínicas registradas.</p>`;
+  const btn=puedeCrear?`<div class="hd"><h4>Sesiones clínicas</h4><button class="btn" id="nsesion">Registrar sesión</button></div>`:`<h4>Sesiones clínicas</h4>`;
+  return `${btn}${rows}`;
+}
+function docsHTML(h, puedeSubir, pid){
+  const list=(h.documentos||[]);
+  const rows=list.length?`<div class="tw"><table><thead><tr><th>Fecha</th><th>Documento</th><th>Tipo</th><th></th></tr></thead><tbody>${list.map(d=>`<tr><td>${esc((d.creado||"").slice(0,10))}</td><td>${esc(d.nombre||"")}</td><td>${esc(d.tipo||"")}</td><td class="ac"><button class="lk" data-docdl="${d.id}" data-docname="${esc(d.nombre||'documento')}">Descargar</button></td></tr>`).join("")}</tbody></table></div>`:`<p class="empty">Aún no hay documentos.</p>`;
+  const btn=puedeSubir?`<div class="hd"><h4>Documentos</h4><button class="btn" id="ndoc">Subir documento</button></div>`:`<h4>Documentos</h4>`;
+  return `${btn}${rows}`;
+}
+async function descargarDoc(id, nombre){
+  try{
+    const r=await fetch(`/api/documentos/${id}/descargar`,{headers:{...(S.token?{Authorization:"Bearer "+S.token}:{})}});
+    if(!r.ok){let d=null;try{d=await r.json()}catch{};throw new Error(d?.detail||'No se pudo descargar')}
+    const blob=await r.blob(); const url=URL.createObjectURL(blob);
+    const a=document.createElement('a'); a.href=url; a.download=nombre||'documento'; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1500);
+  }catch(e){toast(e.message,1)}
+}
+function wireDocs(el){
+  $$("[data-docdl]",el).forEach(b=>b.onclick=()=>descargarDoc(b.dataset.docdl,b.dataset.docname));
+}
+async function formSesionClinica(pid, onOk){
+  let espOpts=[];
+  if(PANEL.rol==="admin"){
+    try{const E=await api("/admin/especialistas"); espOpts=E.map(e=>[e.id,e.nombre]);}catch{}
+  }
+  const F=[
+    ...(PANEL.rol==="admin"?[{n:"especialista_id",l:"Especialista",t:"select",num:1,o:espOpts}]:[]),
+    {n:"fecha",l:"Fecha",t:"date",r:1},
+    {n:"numero_sesion",l:"N° sesión (opcional)",t:"number",num:1,x:'min="1" max="500"'},
+    {n:"objetivo",l:"Objetivo",t:"textarea"},
+    {n:"actividades",l:"Actividades realizadas",t:"textarea"},
+    {n:"evolucion",l:"Evolución",t:"textarea",r:1},
+    {n:"observaciones",l:"Observaciones",t:"textarea"},
+    {n:"recomendaciones",l:"Recomendaciones",t:"textarea"},
+    {n:"proxima_sesion",l:"Próxima sesión (opcional)",t:"date"}
+  ];
+  const init={fecha:hoy()};
+  if(PANEL.rol==="admin"&&espOpts[0]) init.especialista_id=espOpts[0][0];
+  formulario("Registrar sesión clínica",F, async v=>{v.paciente_id=pid; await api("/sesiones-clinicas","POST",v); toast("Sesión clínica registrada"); onOk&&onOk(); }, init);
+}
+function formDocumento(pid, onOk){
+  const m=openModal(`<h3>Subir documento</h3><form class="grid"><label>Archivo<input type="file" name="file" required accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.doc,.docx,.xls,.xlsx"></label><p class="hint">Máx. 10 MB. El documento se almacena de forma privada y solo usuarios autorizados pueden descargarlo.</p><p class="err"></p><button class="btn">Subir</button></form>`);
+  $("form",m).onsubmit=async e=>{e.preventDefault(); const f=e.target.file.files[0]; if(!f)return; const fd=new FormData(); fd.append('file',f);
+    try{
+      const r=await fetch(`/api/pacientes/${pid}/documentos`,{method:'POST',headers:{...(S.token?{Authorization:"Bearer "+S.token}:{})},body:fd});
+      const ct=r.headers.get('content-type')||''; const d=ct.includes('json')?await r.json():{detail:await r.text()};
+      if(!r.ok) throw new Error(d.detail||'No se pudo subir');
+      closeModal(); toast('Documento subido'); onOk&&onOk();
+    }catch(x){$(".err",m).textContent=x.message}
+  };
+}
+async function vHist(el){
+  const h=await api("/mi-expediente");
+  el.innerHTML=head("Mi expediente clínico")+
+    `<div class="card"><p><b>Paciente:</b> ${esc(h.paciente?.nombre||S.user?.nombre||'')}</p><p class="hint">Información clínica visible según autorización del profesional responsable.</p></div>`+
+    head("Tratamientos")+((h.tratamientos&&h.tratamientos.length)?h.tratamientos.map(t=>`<div class="card"><b>${esc(t.diagnostico)}</b> ${badge(t.estado)}<p>${t.hechas}/${t.sesiones_total} sesiones · ${esc(t.indicaciones||"")}</p></div>`).join(""):`<p class="empty">Sin tratamientos registrados.</p>`)+
+    head("Evaluaciones")+evals(h)+
+    head("Sesiones clínicas")+sesionesClinicasHTML(h,false)+
+    head("Documentos")+docsHTML(h,false);
+  wireDocs(el);
+}
 async function vHistEsp(el){
-  const h=await api("/especialista/historial");
+  const [h,ses]=await Promise.all([api("/especialista/historial"), api("/sesiones-clinicas").catch(()=>[])]);
   const citas=h.citas.length?tbl([["f","Fecha y hora",c=>fmt(c.fecha,c.hora)],["paciente","Paciente"],["terapia","Servicio"],["sala","Sala"],["estado","Estado",c=>badge(c.estado)]],h.citas):`<p class="empty">Aún no tienes citas atendidas.</p>`;
   const evs=h.evaluaciones.length?h.evaluaciones.map(v=>`<article class="card"><h4>${fmt(v.fecha,"09:00").split(",")[0]} · ${esc(v.paciente)}</h4><p><b>Evaluación:</b> ${esc(v.evaluacion)}</p>${v.observaciones?`<p><b>Observaciones:</b> ${esc(v.observaciones)}</p>`:""}${v.indicaciones?`<p><b>Indicaciones:</b> ${esc(v.indicaciones)}</p>`:""}<div class="bar"><i style="width:${v.progreso}%"></i></div><small>Progreso ${v.progreso}%</small></article>`).join(""):`<p class="empty">Aún no registraste evaluaciones.</p>`;
   const trat=h.tratamientos.length?tbl([["paciente","Paciente"],["diagnostico","Diagnóstico"],["s","Avance",t=>`${t.hechas}/${t.sesiones_total}`],["estado","Estado",t=>badge(t.estado)]],h.tratamientos):`<p class="empty">Aún no registraste tratamientos.</p>`;
-  el.innerHTML=head("Mi historial de atención")+head("Sesiones atendidas")+citas+head("Evaluaciones registradas")+evs+head("Tratamientos a tu cargo")+trat;
+  const sesHTML=(ses&&ses.length)?ses.map(s=>`<article class="card"><h4>${esc(s.fecha||"")} · ${esc(s.paciente||"")} · Sesión ${s.numero_sesion??"—"}</h4>${s.objetivo?`<p><b>Objetivo:</b> ${esc(s.objetivo)}</p>`:""}${s.evolucion?`<p><b>Evolución:</b> ${esc(s.evolucion)}</p>`:""}${s.recomendaciones?`<p><b>Recomendaciones:</b> ${esc(s.recomendaciones)}</p>`:""}</article>`).join(""):`<p class="empty">Aún no registraste sesiones clínicas.</p>`;
+  el.innerHTML=head("Mi historial de atención")+head("Sesiones atendidas")+citas+head("Evaluaciones registradas")+evs+head("Sesiones clínicas registradas")+sesHTML+head("Tratamientos a tu cargo")+trat;
 }
 async function vTrat(el){
   const r=PANEL.rol,d=await api("/tratamientos");
@@ -116,6 +181,37 @@ async function vTrat(el){
   $("#n",el).onclick=()=>formulario("Nuevo tratamiento",F,async v=>{await api("/tratamientos","POST",v);toast("Tratamiento registrado");recargar()});
   wire(el,d,{e:t=>formulario("Editar tratamiento",F.filter(f=>!/_id$/.test(f.n)),async v=>{await api("/tratamientos/"+t.id,"PUT",v);toast("Actualizado");recargar()},t),d:async t=>{if(confirm("¿Eliminar este tratamiento?")){await api("/tratamientos/"+t.id,"DELETE");toast("Eliminado");recargar()}}})}
 
+async function vSesionesClinicas(el){
+  const r=PANEL.rol;
+  const reqs=[api("/sesiones-clinicas"), api(r==="admin"?"/admin/pacientes":"/pacientes")];
+  if(r==="admin") reqs.push(api("/admin/especialistas"));
+  const [ses,P,E]=await Promise.all(reqs);
+  const puedeCrear=r==="admin"||r==="especialista";
+  el.innerHTML=head("Sesiones clínicas", puedeCrear?`<button class="btn" id="nsc">Registrar sesión</button>`:"")+
+    (ses.length?tbl([["fecha","Fecha"],["paciente","Paciente"],["especialista","Especialista"],["numero_sesion","N°"],["objetivo","Objetivo",s=>esc((s.objetivo||"").slice(0,80))],["evolucion","Evolución",s=>esc((s.evolucion||"").slice(0,80))]], ses):`<p class="empty">Aún no hay sesiones clínicas registradas.</p>`);
+  if(puedeCrear){
+    $("#nsc",el).onclick=()=>{
+      const pacOpts=P.map(p=>[p.id,p.nombre]);
+      if(!pacOpts.length){toast("No hay pacientes disponibles",1);return}
+      const F=[
+        {n:"paciente_id",l:"Paciente",t:"select",num:1,o:pacOpts},
+        ...(r==="admin"?[{n:"especialista_id",l:"Especialista",t:"select",num:1,o:(E||[]).map(e=>[e.id,e.nombre])}]:[]),
+        {n:"fecha",l:"Fecha",t:"date",r:1},
+        {n:"numero_sesion",l:"N° sesión (opcional)",t:"number",num:1,x:'min="1" max="500"'},
+        {n:"objetivo",l:"Objetivo",t:"textarea"},
+        {n:"actividades",l:"Actividades realizadas",t:"textarea"},
+        {n:"evolucion",l:"Evolución",t:"textarea",r:1},
+        {n:"observaciones",l:"Observaciones",t:"textarea"},
+        {n:"recomendaciones",l:"Recomendaciones",t:"textarea"},
+        {n:"proxima_sesion",l:"Próxima sesión (opcional)",t:"date"}
+      ];
+      const init={fecha:hoy(),paciente_id:pacOpts[0][0]};
+      if(r==="admin"&&E&&E[0]) init.especialista_id=E[0].id;
+      formulario("Registrar sesión clínica",F, async v=>{await api("/sesiones-clinicas","POST",v); toast("Sesión clínica registrada"); recargar();}, init);
+    };
+  }
+}
+
 /* ---------------- Personas (pacientes y especialistas) ---------------- */
 const PF=(esp,T)=>[{n:"nombre",l:"Nombre completo",r:1},{n:"email",l:"Correo",t:"email",r:1},{n:"password",l:"Contraseña (nueva)",t:"password",x:'minlength="8" autocomplete="new-password"'},{n:"telefono",l:esp?"Teléfono (SMS)":"Teléfono",x:'pattern="[0-9+ ]{6,15}"'},
   ...(esp?[{n:"terapia_id",l:"Especialidad",t:"select",num:1,o:T.map(t=>[t.id,t.nombre])},{n:"cmp",l:"Colegiatura"},{n:"bio",l:"Presentación",t:"textarea"}]:[{n:"dni",l:"DNI",x:'pattern="\\d{8}"'},{n:"nacimiento",l:"Fecha de nacimiento",t:"date"},{n:"direccion",l:"Dirección"}]),{n:"activo",l:"Estado",t:"select",num:1,o:[[1,"Activo"],[0,"Inactivo"]]}];
@@ -123,7 +219,20 @@ async function personas(el,tipo){
   const adm=PANEL.rol==="admin",esp=tipo==="especialistas",d=await api(adm?"/admin/"+tipo:"/pacientes"),T=esp?S.pub.terapias:[];
   el.innerHTML=head(esp?"Especialistas":"Pacientes",adm?`<button class="btn" id="n">Agregar</button>`:"")+tbl([["nombre",esp?"Especialista":"Paciente"],esp?["terapia","Especialidad"]:["dni","DNI"],["email","Correo"],["telefono","Teléfono"],["activo","Estado",p=>p.activo?"Activo":"Inactivo"]],d,(p,i)=>(esp?"":bt("h","Historial",i))+(adm?bt("e","Editar",i)+bt("d","Desactivar",i,"x"):""));
   if(adm){const nom=esp?"especialista":"paciente";$("#n",el).onclick=()=>formulario("Nuevo "+nom,PF(esp,T),async v=>{await api("/admin/"+tipo,"POST",v);toast("Registrado");recargar()},{activo:1})}
-  wire(el,d,{h:async p=>{try{const h=await api(`/pacientes/${p.id}/historial`);const m=openModal(`<h3>Historial de ${esc(p.nombre)}</h3>${h.tratamientos.map(t=>`<div class="card"><b>${esc(t.diagnostico)}</b> ${badge(t.estado)}<p>${t.hechas}/${t.sesiones_total} sesiones · ${esc(t.indicaciones||"")}</p></div>`).join("")}${evals(h)}<button class="btn o" id="cl">Cerrar</button>`);$("#cl",m).onclick=closeModal}catch(x){toast(x.message,1)}},
+  wire(el,d,{h:async p=>{try{
+    const h=await api(`/pacientes/${p.id}/expediente`);
+    const puedeRegistrar=PANEL.rol==="admin"||PANEL.rol==="especialista";
+    const m=openModal(`<h3>Expediente de ${esc(p.nombre)}</h3>
+      <h4>Tratamientos</h4>${(h.tratamientos&&h.tratamientos.length)?h.tratamientos.map(t=>`<div class="card"><b>${esc(t.diagnostico)}</b> ${badge(t.estado)}<p>${t.hechas}/${t.sesiones_total} sesiones · ${esc(t.indicaciones||"")}</p></div>`).join(""):`<p class="empty">Sin tratamientos registrados.</p>`}
+      <h4>Evaluaciones</h4>${evals(h)}
+      ${sesionesClinicasHTML(h, puedeRegistrar, p.id)}
+      ${docsHTML(h, puedeRegistrar, p.id)}
+      <div style="margin-top:14px"><button class="btn o" id="cl">Cerrar</button></div>`);
+    wireDocs(m);
+    $("#cl",m).onclick=closeModal;
+    const ns=$("#nsesion",m); if(ns) ns.onclick=()=>{closeModal(); formSesionClinica(p.id, ()=>{ recargar(); });};
+    const nd=$("#ndoc",m); if(nd) nd.onclick=()=>{ closeModal(); formDocumento(p.id, ()=>{ recargar(); }); };
+  }catch(x){toast(x.message,1)}},
     e:p=>formulario("Editar",PF(esp,T),async v=>{await api(`/admin/${tipo}/${p.id}`,"PUT",v);toast("Actualizado");recargar()},p),
     d:async p=>{if(confirm("Se desactivará la cuenta y se conservará su historial. ¿Continuar?")){await api(`/admin/${tipo}/${p.id}`,"DELETE");toast("Cuenta desactivada");recargar()}}})}
 

@@ -4,6 +4,7 @@ const TABS=[
   ["hoy","Citas de hoy",el=>vCitas(el,true)],
   ["citas","Agenda",el=>vCitas(el,false)],
   ["pac","Pacientes",el=>personas(el,"pacientes")],
+  ["ses","Sesiones clínicas",vSesionesClinicas],
   ["trat","Tratamientos",vTrat],
   ["hist","Historial",vHistEsp],
   ["perfil","Mi cuenta",vPerfil]

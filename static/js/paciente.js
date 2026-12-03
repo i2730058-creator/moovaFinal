@@ -3,7 +3,7 @@
 const TABS=[
   ["citas","Mis citas",el=>vCitas(el,false)],
   ["trat","Tratamiento",vTrat],
-  ["hist","Historial",vHist],
+  ["hist","Mi expediente",vHist],
   ["perfil","Mis datos",vPerfil]
 ];
 iniciarPanel("paciente",TABS);

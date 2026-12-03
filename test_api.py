@@ -1,4 +1,5 @@
 import datetime as dt
+import io
 import os
 import tempfile
 
@@ -232,6 +233,42 @@ assert rie2["dias_umbral"] == 3650 and rie2["ausencias_umbral"] == 99
 
 print(c.get("/api/admin/stats", headers=A).json()["por_estado"])
 print(c.get(f"/api/admin/ocupacion?fecha={f}", headers=A).status_code)
+
+# --- Etapa 2: sesiones clinicas, expediente, documentos privados ---
+_pacs = c.get("/api/admin/pacientes", headers=A).json()
+_esps = c.get("/api/admin/especialistas", headers=A).json()
+assert _pacs and _esps
+_pid = _pacs[0]["id"]
+_pid2 = _pacs[1]["id"] if len(_pacs) > 1 else _pid
+_eid = _esps[0]["id"]
+rsc = c.post("/api/sesiones-clinicas", headers=A, json={
+    "paciente_id": _pid, "especialista_id": _eid, "fecha": f, "objetivo": "Obj", "actividades": "Act", "evolucion": "Evo"
+})
+assert rsc.status_code == 200, rsc.text
+_scid = rsc.json()["id"]
+lsc = c.get("/api/sesiones-clinicas", headers=A).json()
+assert any(x["id"] == _scid for x in lsc)
+yo_p = c.get("/api/yo", headers=P).json()
+_pid_p = None
+for px in _pacs:
+    if px.get("email") == yo_p.get("email"):
+        _pid_p = px["id"]
+if _pid_p:
+    exp = c.get("/api/mi-expediente", headers=P)
+    assert exp.status_code == 200, exp.text
+    other = _pid if _pid != _pid_p else _pid2
+    if other != _pid_p:
+        assert c.get(f"/api/pacientes/{other}/expediente", headers=P).status_code == 403
+assert c.get(f"/api/pacientes/{_pid}/expediente", headers=A).status_code == 200
+up = c.post(f"/api/pacientes/{_pid}/documentos", headers=A, files={"file": ("nota.txt", io.BytesIO(b"hola"), "text/plain")})
+assert up.status_code == 200, up.text
+_docid = up.json()["id"]
+dl = c.get(f"/api/documentos/{_docid}/descargar", headers=A)
+assert dl.status_code == 200 and dl.content == b"hola"
+if _pid_p and _pid != _pid_p:
+    assert c.get(f"/api/documentos/{_docid}/descargar", headers=P).status_code == 403
+assert c.put(f"/api/sesiones-clinicas/{_scid}", headers=A, json={}).status_code in (404, 405)
+print("ETAPA2 OK")
 
 # --- Migración no destructiva de una tabla `pagos` antigua (SQLite) ---
 # Reproduce una base ya existente y comprueba que migrar_pagos() conserva las
