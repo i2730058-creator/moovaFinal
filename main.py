@@ -528,6 +528,27 @@ def perfil(u, tabla):
     if not r: raise HTTPException(403, "Perfil no encontrado")
     return r["id"]
 
+def especialista_tiene_paciente(eid, pid):
+    return bool(one("SELECT 1 FROM citas WHERE paciente_id=? AND especialista_id=? "
+                    "UNION SELECT 1 FROM tratamientos WHERE paciente_id=? AND especialista_id=? LIMIT 1",
+                    (pid, eid, pid, eid)))
+
+def asegurar_paciente(u, pid, permitir_paciente=False):
+    p = one("SELECT p.*,u.nombre,u.email,u.telefono,u.activo,u.foto FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE p.id=?", (pid,))
+    if not p: raise HTTPException(404, "Paciente no encontrado")
+    if u["rol"] == "admin":
+        return p
+    if u["rol"] == "paciente":
+        if permitir_paciente and p["usuario_id"] == u["id"]:
+            return p
+        raise HTTPException(403, "No tienes permiso para ver este paciente")
+    if u["rol"] == "especialista":
+        eid = perfil(u, "especialistas")
+        if especialista_tiene_paciente(eid, pid):
+            return p
+        raise HTTPException(403, "No tienes permiso para ver este paciente")
+    raise HTTPException(403, "No tienes permiso")
+
 # ---------- disponibilidad ----------
 def _ignorar_sql(ignorar):
     if ignorar is None: return "", ()
@@ -599,6 +620,19 @@ class TratIn(BaseModel):
     paciente_id: Optional[int] = None; especialista_id: Optional[int] = None
     diagnostico: str = Field(min_length=3, max_length=200); sesiones_total: int = Field(ge=1, le=100)
     estado: str = Field("activo", pattern="^(activo|pausado|finalizado)$"); indicaciones: Optional[str] = None
+class SesionClinicaIn(BaseModel):
+    paciente_id: int
+    especialista_id: Optional[int] = None
+    tratamiento_id: Optional[int] = None
+    cita_id: Optional[int] = None
+    fecha: str = Field(pattern=FECHA)
+    numero_sesion: Optional[int] = Field(None, ge=1, le=500)
+    objetivo: Optional[str] = Field(None, max_length=500)
+    actividades: Optional[str] = Field(None, max_length=2000)
+    observaciones: Optional[str] = Field(None, max_length=2000)
+    evolucion: Optional[str] = Field(None, max_length=2000)
+    recomendaciones: Optional[str] = Field(None, max_length=2000)
+    proxima_sesion: Optional[str] = Field(None, pattern=FECHA)
 class Contacto(BaseModel):
     nombre: str = Field(min_length=2, max_length=80); email: str = Field(pattern=EMAIL); mensaje: str = Field(min_length=5, max_length=600)
 class PagoIn(BaseModel):
@@ -1206,6 +1240,135 @@ def historial_pac(pid: int, u=Depends(need("admin", "especialista"))):
                    "AND especialista_id=?", (pid, e, pid, e)): raise HTTPException(403, "Este paciente no está asignado a ti")
     return hist(pid)
 
+def _sesiones_clinicas(pid=None, eid=None, tratamiento_id=None):
+    where, args = ["1=1"], []
+    if pid: where.append("sc.paciente_id=?"); args.append(pid)
+    if eid: where.append("sc.especialista_id=?"); args.append(eid)
+    if tratamiento_id: where.append("sc.tratamiento_id=?"); args.append(tratamiento_id)
+    q = ("SELECT sc.*, up.nombre paciente, ue.nombre especialista, t.diagnostico tratamiento_diagnostico "
+         "FROM sesiones_clinicas sc "
+         "JOIN pacientes p ON p.id=sc.paciente_id JOIN usuarios up ON up.id=p.usuario_id "
+         "JOIN especialistas e ON e.id=sc.especialista_id JOIN usuarios ue ON ue.id=e.usuario_id "
+         "LEFT JOIN tratamientos t ON t.id=sc.tratamiento_id "
+         "WHERE " + " AND ".join(where) + " ORDER BY sc.fecha DESC, sc.id DESC")
+    return rows(q, args)
+
+@app.get("/api/sesiones-clinicas")
+def sesiones_clinicas(paciente_id: Optional[int] = None, tratamiento_id: Optional[int] = None, u=Depends(user)):
+    if u["rol"] == "admin":
+        return _sesiones_clinicas(pid=paciente_id, tratamiento_id=tratamiento_id)
+    if u["rol"] == "especialista":
+        eid = perfil(u, "especialistas")
+        if paciente_id:
+            asegurar_paciente(u, paciente_id)
+            return _sesiones_clinicas(pid=paciente_id, eid=eid, tratamiento_id=tratamiento_id)
+        return _sesiones_clinicas(eid=eid, tratamiento_id=tratamiento_id)
+    if u["rol"] == "paciente":
+        pid = perfil(u, "pacientes")
+        return _sesiones_clinicas(pid=pid, tratamiento_id=tratamiento_id)
+    raise HTTPException(403, "No tienes permiso")
+
+@app.post("/api/sesiones-clinicas")
+def sesion_clinica_nueva(b: SesionClinicaIn, request: Request, u=Depends(need("admin", "especialista"))):
+    if not one("SELECT 1 FROM pacientes WHERE id=?", (b.paciente_id,)):
+        raise HTTPException(404, "Paciente no encontrado")
+    if u["rol"] == "especialista":
+        eid = perfil(u, "especialistas")
+        if not especialista_tiene_paciente(eid, b.paciente_id):
+            raise HTTPException(403, "Este paciente no está asignado a ti")
+        b_especialista = eid
+    else:
+        b_especialista = b.especialista_id
+        if not b_especialista:
+            raise HTTPException(422, "Selecciona un especialista")
+        if not one("SELECT 1 FROM especialistas WHERE id=?", (b_especialista,)):
+            raise HTTPException(404, "Especialista no encontrado")
+    if b.tratamiento_id:
+        t = one("SELECT * FROM tratamientos WHERE id=?", (b.tratamiento_id,))
+        if not t: raise HTTPException(404, "Tratamiento no encontrado")
+        if t["paciente_id"] != b.paciente_id: raise HTTPException(422, "El tratamiento no pertenece al paciente")
+        if u["rol"] == "especialista" and t["especialista_id"] != b_especialista:
+            raise HTTPException(403, "Tratamiento no autorizado")
+    if b.cita_id:
+        c = one("SELECT * FROM citas WHERE id=?", (b.cita_id,))
+        if not c: raise HTTPException(404, "Cita no encontrada")
+        if c["paciente_id"] != b.paciente_id: raise HTTPException(422, "La cita no pertenece al paciente")
+        if u["rol"] == "especialista" and c["especialista_id"] != b_especialista:
+            raise HTTPException(403, "Cita no autorizada")
+    sid = run("INSERT INTO sesiones_clinicas(tratamiento_id,cita_id,paciente_id,especialista_id,fecha,numero_sesion,objetivo,actividades,observaciones,evolucion,recomendaciones,proxima_sesion) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+              (b.tratamiento_id, b.cita_id, b.paciente_id, b_especialista, b.fecha, b.numero_sesion, b.objetivo, b.actividades, b.observaciones, b.evolucion, b.recomendaciones, b.proxima_sesion))
+    # actualizar contador de sesiones completadas si hay tratamiento
+    if b.tratamiento_id:
+        try:
+            n = one("SELECT COUNT(*) n FROM sesiones_clinicas WHERE tratamiento_id=?", (b.tratamiento_id,))["n"]
+            run("UPDATE tratamientos SET sesiones_completadas=? WHERE id=?", (int(n), b.tratamiento_id))
+        except Exception:
+            logger.exception("No se pudo actualizar sesiones_completadas")
+    auditar("sesion_clinica_creada", usuario=u, tabla="sesiones_clinicas", registro_id=sid,
+            detalle={"paciente_id": b.paciente_id, "especialista_id": b_especialista, "tratamiento_id": b.tratamiento_id, "cita_id": b.cita_id},
+            request=request)
+    return {"id": sid}
+
+@app.get("/api/pacientes/{pid}/expediente")
+def expediente_paciente(pid: int, u=Depends(user)):
+    asegurar_paciente(u, pid, permitir_paciente=True)
+    base = hist(pid)
+    base["sesiones_clinicas"] = _sesiones_clinicas(pid=pid)
+    base["documentos"] = rows("SELECT d.id,d.paciente_id,d.nombre,d.tipo,d.creado,d.subido_por,u.nombre subido_por_nombre "
+                              "FROM documentos_paciente d LEFT JOIN usuarios u ON u.id=d.subido_por WHERE d.paciente_id=? ORDER BY d.id DESC", (pid,))
+    base["paciente"] = one("SELECT p.*,u.nombre,u.email,u.telefono,u.activo,u.foto,u.rol FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE p.id=?", (pid,))
+    return base
+
+@app.get("/api/mi-expediente")
+def mi_expediente(u=Depends(need("paciente"))):
+    pid = perfil(u, "pacientes")
+    return expediente_paciente(pid, u)
+
+@app.get("/api/pacientes/{pid}/documentos")
+def documentos_paciente(pid: int, u=Depends(user)):
+    asegurar_paciente(u, pid, permitir_paciente=True)
+    return rows("SELECT d.id,d.paciente_id,d.nombre,d.tipo,d.creado,d.subido_por,u.nombre subido_por_nombre "
+                "FROM documentos_paciente d LEFT JOIN usuarios u ON u.id=d.subido_por WHERE d.paciente_id=? ORDER BY d.id DESC", (pid,))
+
+@app.post("/api/pacientes/{pid}/documentos")
+async def subir_documento_paciente(pid: int, request: Request, file: UploadFile = File(...), u=Depends(need("admin","especialista"))):
+    asegurar_paciente(u, pid, permitir_paciente=False)
+    nombre = os.path.basename(file.filename or "documento")
+    if not nombre: raise HTTPException(422, "Nombre de archivo inválido")
+    data = await file.read()
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(422, "El archivo no debe superar 10 MB")
+    ext = os.path.splitext(nombre)[1].lower()
+    permitidos = {".pdf",".png",".jpg",".jpeg",".webp",".txt",".doc",".docx",".xls",".xlsx"}
+    if ext not in permitidos:
+        raise HTTPException(422, "Tipo de archivo no permitido")
+    os.makedirs(DOCS_DIR, exist_ok=True)
+    safe = f"p{pid}_{secrets.token_hex(8)}{ext}"
+    ruta_abs = os.path.join(DOCS_DIR, safe)
+    with open(ruta_abs, "wb") as fh:
+        fh.write(data)
+    ruta_rel = f"privado/documentos/{safe}"
+    doc_id = run("INSERT INTO documentos_paciente(paciente_id,nombre,ruta,tipo,subido_por) VALUES(?,?,?,?,?)",
+                 (pid, nombre[:255], ruta_rel, (file.content_type or ext.lstrip('.'))[:80], u["id"]))
+    auditar("documento_paciente_subido", usuario=u, tabla="documentos_paciente", registro_id=doc_id,
+            detalle={"paciente_id": pid, "nombre": nombre[:255]}, request=request)
+    return {"id": doc_id, "nombre": nombre[:255], "tipo": (file.content_type or ext.lstrip('.'))[:80]}
+
+@app.get("/api/documentos/{doc_id}/descargar")
+def descargar_documento(doc_id: int, u=Depends(user)):
+    d = one("SELECT * FROM documentos_paciente WHERE id=?", (doc_id,))
+    if not d: raise HTTPException(404, "Documento no encontrado")
+    asegurar_paciente(u, d["paciente_id"], permitir_paciente=True)
+    ruta_rel = d.get("ruta") or ""
+    # ruta segura: solo dentro de DOCS_DIR
+    nombre_arch = os.path.basename(ruta_rel.replace("\\", "/"))
+    ruta_abs = os.path.join(DOCS_DIR, nombre_arch)
+    if not os.path.isfile(ruta_abs):
+        raise HTTPException(404, "Archivo no disponible")
+    auditar("documento_paciente_descargado", usuario=u, tabla="documentos_paciente", registro_id=doc_id,
+            detalle={"paciente_id": d["paciente_id"]}, request=None)
+    return FileResponse(ruta_abs, filename=d.get("nombre") or nombre_arch)
+
 @app.post("/api/evaluaciones")
 def evaluar(b: EvalIn, request: Request, u=Depends(need("admin", "especialista"))):
     c = mi_cita(b.cita_id, u)
@@ -1338,7 +1501,7 @@ def a_desactivar(tipo: str, id: int, request: Request, u=Depends(need("admin")))
     auditar("admin_registro_eliminado", usuario=u, tabla=tipo, registro_id=id, request=request)
     return r
 
-RES = {"terapias": ["nombre", "descripcion", "precio", "activo"], "servicios": ["nombre", "duracion_min", "activo"], "salas": ["nombre", "tipo", "activo"],
+RES = {"terapias": ["nombre", "descripcion", "precio", "activo"], "servicios": ["nombre", "duracion_min", "precio", "descripcion", "activo"], "salas": ["nombre", "tipo", "activo"],
        "equipos": ["nombre", "sala_id", "estado", "prox_mantenimiento"], "horarios": ["especialista_id", "dia", "inicio", "fin"],
        "mensajes": ["nombre", "email", "mensaje"]}
 LIST = {"horarios": "SELECT h.*,u.nombre especialista FROM horarios h JOIN especialistas e ON e.id=h.especialista_id JOIN usuarios u ON u.id=e.usuario_id ORDER BY u.nombre,dia,inicio",
@@ -1352,10 +1515,11 @@ def datos(r, d):
         if not (isinstance(d["dia"], int) and 0 <= d["dia"] <= 6 and re.match(HORA, d["inicio"] or "") and re.match(HORA, d["fin"] or "") and d["inicio"] < d["fin"]):
             raise HTTPException(422, "Revisa el día y que la hora de inicio sea menor a la de fin (HH:MM)")
     if r in ("terapias", "servicios", "salas", "equipos") and not (d["nombre"] or "").strip(): raise HTTPException(422, "El nombre es obligatorio")
-    if r == "terapias":
-        try: d["precio"] = round(float(d["precio"] or 0), 2)
+    if r in ("terapias","servicios"):
+        try: d["precio"] = round(float(d.get("precio") or 0), 2)
         except (TypeError, ValueError): raise HTTPException(422, "El precio debe ser un número")
-        if d["precio"] <= 0: raise HTTPException(422, "El precio debe ser mayor a 0")
+        if d["precio"] < 0: raise HTTPException(422, "El precio no puede ser negativo")
+        if r == "terapias" and d["precio"] <= 0: raise HTTPException(422, "El precio debe ser mayor a 0")
     return d
 
 @app.get("/api/admin/stats")
@@ -1876,6 +2040,8 @@ def detener_scheduler():
         t.join(timeout=5)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PRIV_DIR = os.path.join(BASE_DIR, "data_privada")
+DOCS_DIR = os.path.join(PRIV_DIR, "documentos")
 # Imágenes de la clínica (banner del INICIO, etc.) se sirven desde /imagenes/.
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon():

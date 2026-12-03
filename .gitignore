@@ -8,4 +8,5 @@ __pycache__/
 .venv/
 backup_moovaclinic_db*.sql
 imagenes/perfiles/
+data_privada/
 
