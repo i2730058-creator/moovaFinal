@@ -270,8 +270,30 @@ async function vRec(el){
 async function ocup(el){const f=el.dataset.f||hoy(),o=await api("/admin/ocupacion?fecha="+f),H=[...Array(12).keys()].map(i=>String(i+8).padStart(2,"0")+":00");
   el.innerHTML=`<div class="hd"><h3>Ocupación de salas</h3><input type="date" value="${f}" style="width:auto"></div><div class="tw"><table class="occ"><tr><th>Sala</th>${H.map(h=>`<th>${h.slice(0,2)}</th>`).join("")}</tr>${o.salas.map(s=>`<tr><td>${esc(s.nombre)}${s.activo?"":" (inactiva)"}<small>${s.eq_ok} equipos operativos${s.eq_mant?` · ${s.eq_mant} en mantenimiento`:""}</small></td>${H.map(h=>`<td class="${o.uso.some(u=>u.sala_id===s.id&&u.hora===h)?"on":""}"></td>`).join("")}</tr>`).join("")}</table></div>`;
   $("input",el).onchange=e=>{el.dataset.f=e.target.value;ocup(el)}}
-async function vRes(el){const s=await api("/admin/stats"),mx=a=>Math.max(1,...a.map(x=>x.n)),bars=a=>a.map(x=>`<div class="row"><span>${esc(x.k)}</span><div class="bar"><i style="width:${x.n/mx(a)*100}%"></i></div><b>${x.n}</b></div>`).join("")||`<p class="empty">Sin datos.</p>`;
-  el.innerHTML=head("Resumen")+`<div class="stats">${[["Citas hoy",s.hoy],["Pendientes por confirmar",s.pendientes],["Pacientes activos",s.pacientes],["Especialistas",s.especialistas],["Equipos fuera de operación",s.mantenimiento]].map(x=>`<div class="card"><b>${x[1]}</b>${x[0]}</div>`).join("")}</div>${head("Citas por estado")}<div class="card">${bars(s.por_estado)}</div>${head("Citas por servicio")}<div class="card">${bars(s.por_terapia)}</div>`}
+async function vRes(el){
+  const s=await api("/admin/stats"), mx=a=>Math.max(1,...(a||[]).map(x=>+x.n||0));
+  const bars=a=>(a&&a.length)?a.map(x=>`<div class="row"><span>${esc(x.k)}</span><div class="bar"><i style="width:${((+x.n||0)/mx(a)*100).toFixed(1)}%"></i></div><b>${x.n}</b></div>`).join(""):`<p class="empty">Sin datos.</p>`;
+  const ing=s.ingresos||{};
+  const kpis=[
+    ["Citas hoy", s.hoy, "Agenda del día"],
+    ["Pendientes", s.pendientes, "Por confirmar/atender"],
+    ["Pacientes activos", s.pacientes, "Cuentas activas"],
+    ["Especialistas", s.especialistas, "Profesionales activos"],
+    ["Tratamientos activos", s.tratamientos_activos||0, "En seguimiento"],
+    ["Nuevos pacientes (mes)", s.nuevos_pacientes_mes||0, "Este mes"],
+    ["Ingresos diarios", money(ing.diario||0), "Pagos confirmados"],
+    ["Ingresos mensuales", money(ing.mensual||0), "Mes actual"],
+  ];
+  el.innerHTML=head("Panel general", `<span class="hint">Datos en tiempo real</span>`)+
+    `<div class="kpi-grid">${kpis.map(k=>`<div class="kpi"><div class="k">${esc(k[0])}</div><div class="v">${esc(k[1])}</div><small>${esc(k[2])}</small></div>`).join("")}</div>`+
+    `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px">`+
+      `<div class="card"><div class="hd" style="margin:0 0 10px"><h4>Citas por estado</h4></div>${bars(s.por_estado)}</div>`+
+      `<div class="card"><div class="hd" style="margin:0 0 10px"><h4>Citas por servicio</h4></div>${bars(s.por_terapia)}</div>`+
+    `</div>`+
+    `<div class="card" style="margin-top:16px"><div class="hd" style="margin:0 0 10px"><h4>Indicadores operativos</h4></div>
+      <div class="stats" style="margin:0">${[["Completadas",s.completadas||0],["Canceladas",s.canceladas||0],["Pacientes en seguimiento",s.pacientes_seguimiento||0],["Equipos fuera de operación",s.mantenimiento||0]].map(x=>`<div class="card" style="box-shadow:none;background:#f8fbfe"><b style="font-size:1.6rem">${esc(x[1])}</b>${esc(x[0])}</div>`).join("")}</div>
+    </div>`;
+}
 async function vPerfil(el){const u=S.user,pa=u.rol==="paciente";
   const fotoBlock=`<div class="card" style="max-width:520px;display:flex;align-items:center;gap:16px;margin-bottom:14px"><div id="pfotoPrev" style="cursor:pointer" title="Cambiar foto de perfil">${fotoHTML(u,72)}</div><div><b>${esc(u.nombre||'')}</b><div class="hint" style="margin:4px 0 8px">${{admin:'Admin',especialista:'Doctor',paciente:'Paciente'}[u.rol]||u.rol}</div><button type="button" class="btn o" id="btnFoto">Cambiar foto</button></div></div>`;
   if(pa){
