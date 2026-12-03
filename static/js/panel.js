@@ -26,6 +26,7 @@ function fotoHTML(u,size){
 }
 function panelHead(rol, active){
   const n=$("#nav");if(!n)return;
+  n.classList.toggle("admin-nav", rol==="admin");
   const tabs=(PANEL&&PANEL.tabs)||[];
   active=active||PANEL?.tab||tabs[0]?.[0];
   const links=tabs.map(t=>`<a href="?tab=${t[0]}" class="${t[0]===active?"on":""}">${t[1]}</a>`).join("");
