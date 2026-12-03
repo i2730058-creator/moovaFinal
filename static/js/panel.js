@@ -26,15 +26,28 @@ function fotoHTML(u,size){
 }
 function panelHead(rol, active){
   const n=$("#nav");if(!n)return;
-  n.classList.toggle("admin-nav", rol==="admin");
   const tabs=(PANEL&&PANEL.tabs)||[];
   active=active||PANEL?.tab||tabs[0]?.[0];
-  const links=tabs.map(t=>`<a href="?tab=${t[0]}" class="${t[0]===active?"on":""}">${t[1]}</a>`).join("");
   const rolLbl={admin:'Admin',especialista:'Doctor',paciente:'Paciente'}[rol]||rol;
   const u=S.user||{};
-  n.innerHTML=logo()+`<nav class="pnav">${links}</nav><div class="sp"><button class="pperfil" id="pperfil" type="button" title="Cambiar foto de perfil">${fotoHTML(u,38)}<span class="pinfo"><b>${esc(u.nombre||'')}</b><small>${rolLbl}</small></span></button><button class="btn" id="out">Salir</button></div>`;
+  const links=tabs.map(t=>`<a href="?tab=${t[0]}" class="${t[0]===active?"on":""}">${t[1]}</a>`).join("");
+
+  if(rol==="admin"){
+    document.body.classList.add("admin-layout");
+    n.classList.remove("admin-nav");
+    n.innerHTML=logo()+`<div class="sp"><button class="btn" id="out">Salir</button></div>`;
+    let sb=document.getElementById("sidebar");
+    if(!sb){sb=document.createElement("aside");sb.id="sidebar";sb.className="sidebar";n.insertAdjacentElement("afterend",sb);}
+    sb.innerHTML=`<div class="sb-profile" id="sbperfil" title="Cambiar foto de perfil">${fotoHTML(u,52)}<div class="sb-pinfo"><b>${esc(u.nombre||'')}</b><small>${rolLbl}</small></div></div><nav class="sb-nav">${links}</nav>`;
+    const sp=$("#sbperfil",sb); if(sp) sp.onclick=subirFoto;
+  } else {
+    document.body.classList.remove("admin-layout");
+    const sb=document.getElementById("sidebar"); if(sb) sb.remove();
+    n.classList.toggle("admin-nav", false);
+    n.innerHTML=logo()+`<nav class="pnav">${links}</nav><div class="sp"><button class="pperfil" id="pperfil" type="button" title="Cambiar foto de perfil">${fotoHTML(u,38)}<span class="pinfo"><b>${esc(u.nombre||'')}</b><small>${rolLbl}</small></span></button><button class="btn" id="out">Salir</button></div>`;
+    const pp=$("#pperfil",n); if(pp) pp.onclick=subirFoto;
+  }
   $("#out",n).onclick=async()=>{try{await api("/logout","POST")}catch{}S.token=null;S.user=null;localStorage.removeItem("t");location.href="/index.html"};
-  $("#pperfil",n).onclick=subirFoto;
 }
 
 async function iniciarPanel(rol,tabs){

@@ -50,6 +50,19 @@ img{max-width:100%}
 /* LAYOUT */
 #app{min-height:calc(100vh - 72px)}
 #v{padding:28px max(16px,4vw) 40px;min-width:0;max-width:1640px;margin:0 auto;width:100%}
+
+/* ADMIN SIDEBAR LAYOUT */
+body.admin-layout #app{margin-left:280px}
+.sidebar{position:fixed;left:0;top:0;bottom:0;width:280px;background:#fff;border-right:1px solid var(--line-soft);box-shadow:4px 0 24px rgba(16,32,51,.04);z-index:20;overflow-y:auto;padding:88px 14px 18px}
+.sb-profile{display:flex;align-items:center;gap:12px;padding:14px;border-radius:16px;background:linear-gradient(180deg,#f5faff,#edf5fc);border:1px solid #dceaf5;margin-bottom:14px;cursor:pointer}
+.sb-profile:hover{background:#eaf4fd}
+.sb-pinfo{min-width:0;display:flex;flex-direction:column;line-height:1.25}
+.sb-pinfo b{font-size:.92rem;color:#163a5c;white-space:normal;overflow:hidden;text-overflow:ellipsis}
+.sb-pinfo small{font-size:.76rem;color:var(--muted);font-weight:700}
+.sb-nav{display:flex;flex-direction:column;gap:2px}
+.sb-nav a{display:block;padding:.72em .9em;border-radius:12px;color:#35516b;text-decoration:none;font-weight:700;font-size:.9rem;transition:.15s}
+.sb-nav a:hover{background:#f0f7fd;color:#0b63b6}
+.sb-nav a.on{background:linear-gradient(180deg,#eaf4ff,#deefff);color:#0b63b6;box-shadow:inset 0 0 0 1px #cfe2f3}
 .hd{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:26px 0 14px;flex-wrap:wrap}
 #v>.hd:first-child{margin-top:0}
 .hd h3{margin:0;font-size:1.55rem;letter-spacing:-.02em}
@@ -157,6 +170,10 @@ code{background:#edf4fb;padding:.15em .45em;border-radius:6px;font-size:.88em;co
   .nav nav,.pnav{order:3;flex:1 1 100%;overflow-x:auto;flex-wrap:nowrap;padding-bottom:2px;-webkit-overflow-scrolling:touch}
   .nav.admin-nav .pnav{justify-content:flex-start}
   .pinfo{display:none}.pperfil{padding:3px}
+  body.admin-layout #app{margin-left:0}
+  .sidebar{position:static;width:auto;top:auto;bottom:auto;border-right:0;border-bottom:1px solid var(--line-soft);box-shadow:none;padding:14px;max-height:none}
+  .sb-nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px}
+  .sb-nav a{padding:.6em .7em;font-size:.84rem}
   #v{padding:20px 14px 32px}
   .stats,.kpi-grid{grid-template-columns:repeat(2,1fr);gap:12px}
   .card{padding:16px;border-radius:16px}
