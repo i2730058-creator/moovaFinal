@@ -79,10 +79,11 @@ CREATE TABLE IF NOT EXISTS usuarios(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL
   rol TEXT NOT NULL CHECK(rol IN('admin','especialista','paciente')), telefono TEXT, foto TEXT, activo INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS sesiones(token TEXT PRIMARY KEY, usuario_id INTEGER NOT NULL REFERENCES usuarios(id), creado TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS terapias(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, descripcion TEXT, precio REAL NOT NULL DEFAULT 60, activo INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS servicios(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, duracion_min INTEGER, activo INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS servicios(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, duracion_min INTEGER, precio REAL NOT NULL DEFAULT 0, descripcion TEXT, activo INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS especialistas(id INTEGER PRIMARY KEY, usuario_id INTEGER UNIQUE NOT NULL REFERENCES usuarios(id),
-  terapia_id INTEGER NOT NULL REFERENCES terapias(id), cmp TEXT, bio TEXT);
-CREATE TABLE IF NOT EXISTS pacientes(id INTEGER PRIMARY KEY, usuario_id INTEGER UNIQUE NOT NULL REFERENCES usuarios(id), dni TEXT, nacimiento TEXT, direccion TEXT);
+  terapia_id INTEGER NOT NULL REFERENCES terapias(id), cmp TEXT, bio TEXT, formacion TEXT, experiencia TEXT);
+CREATE TABLE IF NOT EXISTS pacientes(id INTEGER PRIMARY KEY, usuario_id INTEGER UNIQUE NOT NULL REFERENCES usuarios(id), dni TEXT, nacimiento TEXT, direccion TEXT,
+  antecedentes TEXT, contacto_emergencia TEXT, observaciones_admin TEXT);
 CREATE TABLE IF NOT EXISTS horarios(id INTEGER PRIMARY KEY, especialista_id INTEGER NOT NULL REFERENCES especialistas(id),
   dia INTEGER NOT NULL CHECK(dia BETWEEN 0 AND 6), inicio TEXT NOT NULL, fin TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS salas(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, tipo TEXT, activo INTEGER DEFAULT 1);
@@ -91,16 +92,26 @@ CREATE TABLE IF NOT EXISTS equipos(id INTEGER PRIMARY KEY, nombre TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS citas(id INTEGER PRIMARY KEY, paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
   especialista_id INTEGER NOT NULL REFERENCES especialistas(id), sala_id INTEGER NOT NULL REFERENCES salas(id),
   fecha TEXT NOT NULL, hora TEXT NOT NULL, motivo TEXT, estado TEXT DEFAULT 'pendiente',
+  servicio_id INTEGER REFERENCES servicios(id), duracion_min INTEGER, notas TEXT,
   recordatorio_enviado INTEGER NOT NULL DEFAULT 0, recordatorio_enviado_en TEXT, recordatorio_error TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_cita_esp ON citas(especialista_id,fecha,hora) WHERE estado<>'cancelada';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_cita_sala ON citas(sala_id,fecha,hora) WHERE estado<>'cancelada';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_cita_pac ON citas(paciente_id,fecha,hora) WHERE estado<>'cancelada';
 CREATE TABLE IF NOT EXISTS tratamientos(id INTEGER PRIMARY KEY, paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
   especialista_id INTEGER NOT NULL REFERENCES especialistas(id), diagnostico TEXT NOT NULL, sesiones_total INTEGER NOT NULL,
+  sesiones_completadas INTEGER NOT NULL DEFAULT 0, servicio_id INTEGER REFERENCES servicios(id),
   estado TEXT DEFAULT 'activo', indicaciones TEXT, inicio TEXT DEFAULT CURRENT_DATE);
 CREATE TABLE IF NOT EXISTS evaluaciones(id INTEGER PRIMARY KEY, cita_id INTEGER UNIQUE REFERENCES citas(id) ON DELETE SET NULL,
   paciente_id INTEGER NOT NULL REFERENCES pacientes(id), especialista_id INTEGER NOT NULL REFERENCES especialistas(id),
   fecha TEXT NOT NULL, evaluacion TEXT, observaciones TEXT, indicaciones TEXT, progreso INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sesiones_clinicas(id INTEGER PRIMARY KEY AUTOINCREMENT, tratamiento_id INTEGER REFERENCES tratamientos(id),
+  cita_id INTEGER REFERENCES citas(id), paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
+  especialista_id INTEGER NOT NULL REFERENCES especialistas(id), fecha TEXT NOT NULL,
+  numero_sesion INTEGER, objetivo TEXT, actividades TEXT, observaciones TEXT, evolucion TEXT,
+  recomendaciones TEXT, proxima_sesion TEXT, creado TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS documentos_paciente(id INTEGER PRIMARY KEY AUTOINCREMENT, paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
+  nombre TEXT NOT NULL, ruta TEXT NOT NULL, tipo TEXT, subido_por INTEGER REFERENCES usuarios(id),
+  creado TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS mensajes(id INTEGER PRIMARY KEY, nombre TEXT, email TEXT, mensaje TEXT, creado TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS pagos(id INTEGER PRIMARY KEY AUTOINCREMENT, cita_id INTEGER NOT NULL REFERENCES citas(id),
   paciente_id INTEGER NOT NULL REFERENCES pacientes(id), metodo TEXT NOT NULL, monto REAL NOT NULL,
@@ -146,11 +157,13 @@ CREATE TABLE IF NOT EXISTS `terapias` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS `servicios` (
   `id` INT NOT NULL AUTO_INCREMENT, `nombre` VARCHAR(120) NOT NULL,
-  `duracion_min` INT DEFAULT NULL, `activo` TINYINT(1) NOT NULL DEFAULT 1, PRIMARY KEY (`id`)
+  `duracion_min` INT DEFAULT NULL, `precio` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `descripcion` TEXT DEFAULT NULL, `activo` TINYINT(1) NOT NULL DEFAULT 1, PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS `especialistas` (
   `id` INT NOT NULL AUTO_INCREMENT, `usuario_id` INT NOT NULL, `terapia_id` INT NOT NULL,
   `cmp` VARCHAR(30) DEFAULT NULL, `bio` VARCHAR(400) DEFAULT NULL,
+  `formacion` TEXT DEFAULT NULL, `experiencia` TEXT DEFAULT NULL,
   PRIMARY KEY (`id`), UNIQUE KEY `uq_especialistas_usuario` (`usuario_id`),
   CONSTRAINT `fk_especialistas_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`),
   CONSTRAINT `fk_especialistas_terapia` FOREIGN KEY (`terapia_id`) REFERENCES `terapias` (`id`)
@@ -158,6 +171,7 @@ CREATE TABLE IF NOT EXISTS `especialistas` (
 CREATE TABLE IF NOT EXISTS `pacientes` (
   `id` INT NOT NULL AUTO_INCREMENT, `usuario_id` INT NOT NULL,
   `dni` VARCHAR(20) DEFAULT NULL, `nacimiento` DATE DEFAULT NULL, `direccion` VARCHAR(150) DEFAULT NULL,
+  `antecedentes` TEXT DEFAULT NULL, `contacto_emergencia` VARCHAR(120) DEFAULT NULL, `observaciones_admin` TEXT DEFAULT NULL,
   PRIMARY KEY (`id`), UNIQUE KEY `uq_pacientes_usuario` (`usuario_id`),
   CONSTRAINT `fk_pacientes_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -184,6 +198,7 @@ CREATE TABLE IF NOT EXISTS `citas` (
   `sala_id` INT NOT NULL, `fecha` DATE NOT NULL, `hora` CHAR(5) NOT NULL,
   `motivo` VARCHAR(300) DEFAULT NULL,
   `estado` ENUM('pendiente','confirmada','atendida','cancelada','ausente') NOT NULL DEFAULT 'pendiente',
+  `servicio_id` INT DEFAULT NULL, `duracion_min` INT DEFAULT NULL, `notas` TEXT DEFAULT NULL,
   `recordatorio_enviado` TINYINT(1) NOT NULL DEFAULT 0,
   `recordatorio_enviado_en` DATETIME DEFAULT NULL,
   `recordatorio_error` VARCHAR(255) DEFAULT NULL,
@@ -196,6 +211,7 @@ CREATE TABLE IF NOT EXISTS `citas` (
 CREATE TABLE IF NOT EXISTS `tratamientos` (
   `id` INT NOT NULL AUTO_INCREMENT, `paciente_id` INT NOT NULL, `especialista_id` INT NOT NULL,
   `diagnostico` VARCHAR(200) NOT NULL, `sesiones_total` INT NOT NULL,
+  `sesiones_completadas` INT NOT NULL DEFAULT 0, `servicio_id` INT DEFAULT NULL,
   `estado` ENUM('activo','pausado','finalizado') NOT NULL DEFAULT 'activo',
   `indicaciones` TEXT, `inicio` DATE NOT NULL DEFAULT (CURRENT_DATE), PRIMARY KEY (`id`),
   CONSTRAINT `fk_tratamientos_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
@@ -211,6 +227,27 @@ CREATE TABLE IF NOT EXISTS `evaluaciones` (
   CONSTRAINT `fk_evaluaciones_cita` FOREIGN KEY (`cita_id`) REFERENCES `citas` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_evaluaciones_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
   CONSTRAINT `fk_evaluaciones_especialista` FOREIGN KEY (`especialista_id`) REFERENCES `especialistas` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `sesiones_clinicas` (
+  `id` INT NOT NULL AUTO_INCREMENT, `tratamiento_id` INT DEFAULT NULL, `cita_id` INT DEFAULT NULL,
+  `paciente_id` INT NOT NULL, `especialista_id` INT NOT NULL, `fecha` DATE NOT NULL,
+  `numero_sesion` INT DEFAULT NULL, `objetivo` TEXT DEFAULT NULL, `actividades` TEXT DEFAULT NULL,
+  `observaciones` TEXT DEFAULT NULL, `evolucion` TEXT DEFAULT NULL, `recomendaciones` TEXT DEFAULT NULL,
+  `proxima_sesion` DATE DEFAULT NULL, `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_sesiones_paciente` (`paciente_id`), KEY `idx_sesiones_especialista` (`especialista_id`),
+  CONSTRAINT `fk_sesiones_tratamiento` FOREIGN KEY (`tratamiento_id`) REFERENCES `tratamientos` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sesiones_cita` FOREIGN KEY (`cita_id`) REFERENCES `citas` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sesiones_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
+  CONSTRAINT `fk_sesiones_especialista` FOREIGN KEY (`especialista_id`) REFERENCES `especialistas` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `documentos_paciente` (
+  `id` INT NOT NULL AUTO_INCREMENT, `paciente_id` INT NOT NULL, `nombre` VARCHAR(255) NOT NULL,
+  `ruta` VARCHAR(255) NOT NULL, `tipo` VARCHAR(80) DEFAULT NULL, `subido_por` INT DEFAULT NULL,
+  `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`), KEY `idx_documentos_paciente` (`paciente_id`),
+  CONSTRAINT `fk_documentos_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
+  CONSTRAINT `fk_documentos_usuario` FOREIGN KEY (`subido_por`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS `mensajes` (
   `id` INT NOT NULL AUTO_INCREMENT, `nombre` VARCHAR(80) DEFAULT NULL,
@@ -1324,14 +1361,60 @@ def datos(r, d):
 @app.get("/api/admin/stats")
 def stats(u=Depends(need("admin"))):
     hoy = dt.date.today().isoformat()
-    return {"pacientes": one("SELECT COUNT(*) n FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE u.activo=1")["n"],
-            "especialistas": one("SELECT COUNT(*) n FROM especialistas e JOIN usuarios u ON u.id=e.usuario_id WHERE u.activo=1")["n"],
-            "hoy": one("SELECT COUNT(*) n FROM citas WHERE fecha=? AND estado<>'cancelada'", (hoy,))["n"],
-            "pendientes": one("SELECT COUNT(*) n FROM citas WHERE estado='pendiente'")["n"],
-            "mantenimiento": one("SELECT COUNT(*) n FROM equipos WHERE estado<>'operativo'")["n"],
-            "por_estado": rows("SELECT estado k,COUNT(*) n FROM citas GROUP BY estado"),
-            "por_terapia": rows("SELECT t.nombre k,COUNT(*) n FROM citas c JOIN especialistas e ON e.id=c.especialista_id JOIN terapias t ON t.id=e.terapia_id "
-                                "WHERE c.estado<>'cancelada' GROUP BY t.id")}
+    mes = hoy[:7]
+    # rangos de ingresos
+    if MYSQL:
+        dia_sql = "DATE(COALESCE(pagado_en,creado))=%s"
+        sem_sql = "YEARWEEK(COALESCE(pagado_en,creado),1)=YEARWEEK(%s,1)"
+        mes_sql = "DATE_FORMAT(COALESCE(pagado_en,creado),'%%Y-%%m')=%s"
+        nuevos_mes_sql = "DATE_FORMAT(u_creado.creado,'%%Y-%%m')=%s" if False else None
+    else:
+        dia_sql = "date(COALESCE(pagado_en,creado))=?"
+        sem_sql = "strftime('%Y-%W',COALESCE(pagado_en,creado))=strftime('%Y-%W',?)"
+        mes_sql = "strftime('%Y-%m',COALESCE(pagado_en,creado))=?"
+    # nuevos pacientes del mes: usamos usuarios.creado si existe, sino fallback 0
+    try:
+        if MYSQL:
+            nuevos_mes = one("SELECT COUNT(*) n FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE DATE_FORMAT(p.id*0+CURRENT_DATE,'%%Y-%%m')=%s AND 1=0", (mes,))["n"]
+        else:
+            nuevos_mes = 0
+    except Exception:
+        nuevos_mes = 0
+    # mejor intento con usuarios.creado / created
+    try:
+        ucols = _columnas_mysql("usuarios") if MYSQL else _columnas_sqlite("usuarios")
+        ccol = "creado" if "creado" in ucols else ("created_at" if "created_at" in ucols else None)
+        if ccol:
+            if MYSQL:
+                nuevos_mes = one(f"SELECT COUNT(*) n FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE u.rol='paciente' AND DATE_FORMAT(u.{ccol},'%Y-%m')=%s", (mes,))["n"]
+            else:
+                nuevos_mes = one(f"SELECT COUNT(*) n FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE u.rol='paciente' AND strftime('%Y-%m',u.{ccol})=?", (mes,))["n"]
+    except Exception:
+        pass
+    def ingreso(where_sql, param):
+        try:
+            r = one(f"SELECT COALESCE(SUM(monto),0) n FROM pagos WHERE estado='pagado' AND {where_sql}", (param,))
+            return float(r["n"] or 0)
+        except Exception:
+            return 0.0
+    ingresos = {"diario": ingreso(dia_sql, hoy), "semanal": ingreso(sem_sql, hoy), "mensual": ingreso(mes_sql, mes)}
+    base = {
+        "pacientes": one("SELECT COUNT(*) n FROM pacientes p JOIN usuarios u ON u.id=p.usuario_id WHERE u.activo=1")["n"],
+        "especialistas": one("SELECT COUNT(*) n FROM especialistas e JOIN usuarios u ON u.id=e.usuario_id WHERE u.activo=1")["n"],
+        "hoy": one("SELECT COUNT(*) n FROM citas WHERE fecha=? AND estado<>'cancelada'", (hoy,))["n"],
+        "pendientes": one("SELECT COUNT(*) n FROM citas WHERE estado='pendiente'")["n"],
+        "completadas": one("SELECT COUNT(*) n FROM citas WHERE estado='atendida'")["n"],
+        "canceladas": one("SELECT COUNT(*) n FROM citas WHERE estado='cancelada'")["n"],
+        "nuevos_pacientes_mes": nuevos_mes,
+        "ingresos": ingresos,
+        "tratamientos_activos": one("SELECT COUNT(*) n FROM tratamientos WHERE estado='activo'")["n"],
+        "pacientes_seguimiento": one("SELECT COUNT(DISTINCT paciente_id) n FROM tratamientos WHERE estado='activo'")["n"],
+        "mantenimiento": one("SELECT COUNT(*) n FROM equipos WHERE estado<>'operativo'")["n"],
+        "por_estado": rows("SELECT estado k,COUNT(*) n FROM citas GROUP BY estado"),
+        "por_terapia": rows("SELECT t.nombre k,COUNT(*) n FROM citas c JOIN especialistas e ON e.id=c.especialista_id JOIN terapias t ON t.id=e.terapia_id "
+                            "WHERE c.estado<>'cancelada' GROUP BY t.id"),
+    }
+    return base
 
 @app.get("/api/admin/ocupacion")
 def ocupacion(fecha: str = Query(pattern=FECHA), u=Depends(need("admin"))):
@@ -1645,7 +1728,98 @@ with conn() as c:
     c.executescript(MYSQL_SCHEMA if MYSQL else SCHEMA)
     if MYSQL:
         for trig in MYSQL_TRIGGERS: c.execute(trig)
+def _tabla_mysql(nombre):
+    return bool(one("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (nombre,)))
+
+def _tabla_sqlite(nombre):
+    return bool(one("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (nombre,)))
+
+def migrar_mejoras():
+    """Migraciones aditivas para mejoras del sistema (idempotente)."""
+    if MYSQL:
+        # columnas pacientes
+        pcols = _columnas_mysql("pacientes")
+        for col, ddl in [("antecedentes","ALTER TABLE pacientes ADD COLUMN antecedentes TEXT DEFAULT NULL"),
+                         ("contacto_emergencia","ALTER TABLE pacientes ADD COLUMN contacto_emergencia VARCHAR(120) DEFAULT NULL"),
+                         ("observaciones_admin","ALTER TABLE pacientes ADD COLUMN observaciones_admin TEXT DEFAULT NULL")]:
+            if pcols and col not in pcols: run(ddl)
+        ec = _columnas_mysql("especialistas")
+        for col, ddl in [("formacion","ALTER TABLE especialistas ADD COLUMN formacion TEXT DEFAULT NULL"),
+                         ("experiencia","ALTER TABLE especialistas ADD COLUMN experiencia TEXT DEFAULT NULL")]:
+            if ec and col not in ec: run(ddl)
+        sc = _columnas_mysql("servicios")
+        for col, ddl in [("precio","ALTER TABLE servicios ADD COLUMN precio DECIMAL(10,2) NOT NULL DEFAULT 0.00"),
+                         ("descripcion","ALTER TABLE servicios ADD COLUMN descripcion TEXT DEFAULT NULL")]:
+            if sc and col not in sc: run(ddl)
+        cc = _columnas_mysql("citas")
+        for col, ddl in [("servicio_id","ALTER TABLE citas ADD COLUMN servicio_id INT DEFAULT NULL"),
+                         ("duracion_min","ALTER TABLE citas ADD COLUMN duracion_min INT DEFAULT NULL"),
+                         ("notas","ALTER TABLE citas ADD COLUMN notas TEXT DEFAULT NULL")]:
+            if cc and col not in cc: run(ddl)
+        tc = _columnas_mysql("tratamientos")
+        for col, ddl in [("sesiones_completadas","ALTER TABLE tratamientos ADD COLUMN sesiones_completadas INT NOT NULL DEFAULT 0"),
+                         ("servicio_id","ALTER TABLE tratamientos ADD COLUMN servicio_id INT DEFAULT NULL")]:
+            if tc and col not in tc: run(ddl)
+        # tablas nuevas
+        if not _tabla_mysql("sesiones_clinicas"):
+            run("""CREATE TABLE IF NOT EXISTS `sesiones_clinicas` (
+  `id` INT NOT NULL AUTO_INCREMENT, `tratamiento_id` INT DEFAULT NULL, `cita_id` INT DEFAULT NULL,
+  `paciente_id` INT NOT NULL, `especialista_id` INT NOT NULL, `fecha` DATE NOT NULL,
+  `numero_sesion` INT DEFAULT NULL, `objetivo` TEXT DEFAULT NULL, `actividades` TEXT DEFAULT NULL,
+  `observaciones` TEXT DEFAULT NULL, `evolucion` TEXT DEFAULT NULL, `recomendaciones` TEXT DEFAULT NULL,
+  `proxima_sesion` DATE DEFAULT NULL, `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_sesiones_paciente` (`paciente_id`), KEY `idx_sesiones_especialista` (`especialista_id`),
+  CONSTRAINT `fk_sesiones_tratamiento` FOREIGN KEY (`tratamiento_id`) REFERENCES `tratamientos` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sesiones_cita` FOREIGN KEY (`cita_id`) REFERENCES `citas` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sesiones_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
+  CONSTRAINT `fk_sesiones_especialista` FOREIGN KEY (`especialista_id`) REFERENCES `especialistas` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+        if not _tabla_mysql("documentos_paciente"):
+            run("""CREATE TABLE IF NOT EXISTS `documentos_paciente` (
+  `id` INT NOT NULL AUTO_INCREMENT, `paciente_id` INT NOT NULL, `nombre` VARCHAR(255) NOT NULL,
+  `ruta` VARCHAR(255) NOT NULL, `tipo` VARCHAR(80) DEFAULT NULL, `subido_por` INT DEFAULT NULL,
+  `creado` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`), KEY `idx_documentos_paciente` (`paciente_id`),
+  CONSTRAINT `fk_documentos_paciente` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`),
+  CONSTRAINT `fk_documentos_usuario` FOREIGN KEY (`subido_por`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+    else:
+        pcols = _columnas_sqlite("pacientes")
+        for col, ddl in [("antecedentes","ALTER TABLE pacientes ADD COLUMN antecedentes TEXT"),
+                         ("contacto_emergencia","ALTER TABLE pacientes ADD COLUMN contacto_emergencia TEXT"),
+                         ("observaciones_admin","ALTER TABLE pacientes ADD COLUMN observaciones_admin TEXT")]:
+            if pcols and col not in pcols: run(ddl)
+        ec = _columnas_sqlite("especialistas")
+        for col, ddl in [("formacion","ALTER TABLE especialistas ADD COLUMN formacion TEXT"),
+                         ("experiencia","ALTER TABLE especialistas ADD COLUMN experiencia TEXT")]:
+            if ec and col not in ec: run(ddl)
+        sc = _columnas_sqlite("servicios")
+        for col, ddl in [("precio","ALTER TABLE servicios ADD COLUMN precio REAL NOT NULL DEFAULT 0"),
+                         ("descripcion","ALTER TABLE servicios ADD COLUMN descripcion TEXT")]:
+            if sc and col not in sc: run(ddl)
+        cc = _columnas_sqlite("citas")
+        for col, ddl in [("servicio_id","ALTER TABLE citas ADD COLUMN servicio_id INTEGER REFERENCES servicios(id)"),
+                         ("duracion_min","ALTER TABLE citas ADD COLUMN duracion_min INTEGER"),
+                         ("notas","ALTER TABLE citas ADD COLUMN notas TEXT")]:
+            if cc and col not in cc: run(ddl)
+        tc = _columnas_sqlite("tratamientos")
+        for col, ddl in [("sesiones_completadas","ALTER TABLE tratamientos ADD COLUMN sesiones_completadas INTEGER NOT NULL DEFAULT 0"),
+                         ("servicio_id","ALTER TABLE tratamientos ADD COLUMN servicio_id INTEGER REFERENCES servicios(id)")]:
+            if tc and col not in tc: run(ddl)
+        if not _tabla_sqlite("sesiones_clinicas"):
+            run("""CREATE TABLE IF NOT EXISTS sesiones_clinicas(id INTEGER PRIMARY KEY AUTOINCREMENT, tratamiento_id INTEGER REFERENCES tratamientos(id),
+  cita_id INTEGER REFERENCES citas(id), paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
+  especialista_id INTEGER NOT NULL REFERENCES especialistas(id), fecha TEXT NOT NULL,
+  numero_sesion INTEGER, objetivo TEXT, actividades TEXT, observaciones TEXT, evolucion TEXT,
+  recomendaciones TEXT, proxima_sesion TEXT, creado TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        if not _tabla_sqlite("documentos_paciente"):
+            run("""CREATE TABLE IF NOT EXISTS documentos_paciente(id INTEGER PRIMARY KEY AUTOINCREMENT, paciente_id INTEGER NOT NULL REFERENCES pacientes(id),
+  nombre TEXT NOT NULL, ruta TEXT NOT NULL, tipo TEXT, subido_por INTEGER REFERENCES usuarios(id),
+  creado TEXT DEFAULT CURRENT_TIMESTAMP)""")
+
 migrar_pagos()
+migrar_mejoras()
 if os.getenv("SEED_DEMO", "1") == "1" and not one("SELECT 1 FROM usuarios"): seed()
 
 def _bucle_pagos_vencidos():
